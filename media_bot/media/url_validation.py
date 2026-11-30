@@ -16,7 +16,7 @@ SUPPORTED_HOSTS = {
     "vimeo.com", "player.vimeo.com",
     "music.yandex.ru", "music.yandex.com", "kinescope.io",
     "soundcloud.com", "on.soundcloud.com", "mixcloud.com",
-    "open.spotify.com", "spotify.link",
+    "open.spotify.com", "spotify.link", "twitch.tv", "clips.twitch.tv",
 }
 
 
@@ -86,6 +86,11 @@ def validate_platform_url(url: str) -> str | None:
             )
         )
         return None if is_video else "Пришлите прямую ссылку Vimeo на отдельное видео."
+    if host in {"twitch.tv", "clips.twitch.tv"}:
+        is_vod = len(parts) == 2 and parts[0] == "videos" and parts[1].isdigit()
+        is_clip = ((host == "clips.twitch.tv" and len(parts) == 1)
+                   or (host == "twitch.tv" and len(parts) == 3 and parts[1] == "clip"))
+        return None if is_vod or is_clip else "Пришлите ссылку Twitch на отдельную запись или клип."
     if host == "kinescope.io":
         if ((len(parts) == 2 and parts[0] == "embed") or len(parts) == 1) and re.fullmatch(r"[A-Za-z0-9_-]{8,64}", parts[-1]):
             return None
@@ -95,5 +100,5 @@ def validate_platform_url(url: str) -> str | None:
                 "После завершения эфира пришлите ссылку на его запись.")
     if not supported_host(host):
         return ("Этот сайт пока не поддерживается. Пришлите ссылку на YouTube, Vimeo, Instagram, TikTok, "
-                "SoundCloud, Mixcloud, Kinescope, VK, X, Facebook или Яндекс Музыку.")
+                "Twitch, SoundCloud, Mixcloud, Kinescope, VK, X, Facebook или Яндекс Музыку.")
     return None

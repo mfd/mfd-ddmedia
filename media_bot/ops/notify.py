@@ -10,12 +10,14 @@ import urllib.request
 from pathlib import Path
 
 
-def notification_payload(chat_id: str, message: str, *, show_changes: bool = False) -> dict[str, str]:
+def notification_payload(chat_id: str, message: str, *, show_changes: bool = False,
+                        changelog_url: str | None = None) -> dict[str, str]:
     payload = {"chat_id": chat_id, "text": message}
     if show_changes:
-        payload["reply_markup"] = json.dumps({"inline_keyboard": [[{
-            "text": "Посмотреть изменения", "callback_data": "changelog:latest",
-        }]]}, ensure_ascii=False)
+        buttons = [[{"text": "Посмотреть изменения", "callback_data": "changelog:latest"}]]
+        if changelog_url:
+            buttons.append([{"text": "Открыть журнал", "url": changelog_url}])
+        payload["reply_markup"] = json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)
     return payload
 
 
@@ -35,8 +37,11 @@ def main() -> int:
     base = values.get("LOCAL_API_URL") or values["CLOUD_API_URL"]
     request = urllib.request.Request(
         f"{base.rstrip('/')}/bot{token}/sendMessage",
-        data=urllib.parse.urlencode(notification_payload(owner, args.message,
-                                                         show_changes=args.show_changes)).encode(),
+        data=urllib.parse.urlencode(notification_payload(
+            owner, args.message, show_changes=args.show_changes,
+            changelog_url=(values.get("PUBLIC_BASE_URL", "").rstrip("/") + "/CHANGELOG.txt"
+                           if values.get("PUBLIC_BASE_URL") else None),
+        )).encode(),
         method="POST",
     )
     try:

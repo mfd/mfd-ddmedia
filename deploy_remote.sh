@@ -23,10 +23,13 @@ tar -xzf "$archive" -C "$stage"
 "$python" -m pip install -q -r "$stage/requirements.txt"
 "$python" -m compileall -q "$stage"
 test_data="$(mktemp -d)"
-trap 'rm -rf "$test_data"' EXIT
+maintenance_file="$base/media-bot-data/maintenance"
+trap 'rm -rf "$test_data"; rm -f "$maintenance_file"' EXIT
 (cd "$stage" && BOT_TOKEN='123:TEST' OWNER_ID=1 DATA_DIR="$test_data" \
   "$python" -m unittest discover -s tests -q)
 grep -Fq "SCRIPT_VERSION = \"$version\"" "$stage/media_bot/app.py"
+
+touch "$maintenance_file"
 
 BOT_ENV_FILE="$env_file" python3 "$stage/notify.py" \
   'В боте ведутся технические работы. Скачивание временно приостановлено; сообщу, когда бот снова заработает.'

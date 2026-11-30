@@ -22,18 +22,276 @@ from media_bot.web.links import public_filename
 from media_bot.media.kinescope import manifest_from_page
 from media_bot.i18n import tr
 from media_bot.media.downloader import estimated_size
+from media_bot.media.downloader import extract_metadata, MediaError, _best_thumbnail
+from yt_dlp.utils import DownloadError
 from media_bot.media.filenames import audio_filename
+from media_bot.media.ranges import parse_clip_range
 from media_bot.data.storage import Storage
 from media_bot.media.url_validation import validate_platform_url
 from media_bot.ops.error_log import prune_error_logs
+from media_bot.ops.changelog import latest_entry
+from media_bot.ops.notify import notification_payload
 from media_bot.ops.bug_reports import BugReportStore
 from media_bot.media import yandex_music
+from media_bot.workers.metadata import _yandex_access_status
 from yandex_auth import save_token
 from media_bot.app import audio_output_title, available_file_limit, capacity_message, admin_buttons, description_split_at, MAX_JOB_BYTES, MIN_FREE_BYTES
 import media_bot.app as app_module
 
 
 class BotRegressions(unittest.TestCase):
+    def test_best_thumbnail_chooses_largest_resolution(self):
+        info = {"thumbnail": "https://cdn.example.com/default.jpg", "thumbnails": [
+            {"url": "https://cdn.example.com/small.jpg", "width": 320, "height": 180},
+            {"url": "https://cdn.example.com/large.jpg", "width": 1080, "height": 1920},
+            {"url": "https://cdn.example.com/invalid.jpg", "width": 0, "height": 0},
+        ]}
+        self.assertEqual(_best_thumbnail(info), "https://cdn.example.com/large.jpg")
+
+    def test_latest_changelog_entry_uses_newest_version_not_first_heading(self):
+        contents = "=== 2026.11.15.05.09 ===\nold\n\n=== 2026.11.15.20.00 ===\nnew\n"
+        self.assertEqual(latest_entry(contents), ("2026.11.15.20.00", "new"))
+
+    def test_deployment_notice_includes_direct_changelog_link(self):
+        payload = notification_payload(
+            "1", "done", show_changes=True,
+            changelog_url="https://example.test/CHANGELOG.txt",
+        )
+        keyboard = json.loads(payload["reply_markup"])["inline_keyboard"]
+        self.assertEqual(keyboard[0][0]["callback_data"], "changelog:latest")
+        self.assertEqual(keyboard[1][0]["url"], "https://example.test/CHANGELOG.txt")
+
+    def test_admin_delete_user_revokes_access_and_removes_user_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = Storage(Path(directory) / "bot.sqlite")
+            storage.approve_user(222)
+            storage.set_language(222, "en")
+            storage.log_message(222, "user", "text", "hello")
+            job = storage.add_job(222, "https://youtube.com/watch?v=abcdefghijk", "video",
+                                  {"id": "abcdefghijk"}, "video:360", 1, requester_id=222)
+            stored = Path(directory) / "jobs" / job / "video.mp4"
+            stored.parent.mkdir(parents=True)
+            stored.write_bytes(b"video")
+            storage.update(job, status="sent", file_path=str(stored))
+            files = storage.delete_user(222)
+            self.assertEqual(files, [stored])
+            self.assertTrue(storage.user_is_blocked(222))
+            self.assertEqual(storage.admin_users(), [])
+            self.assertEqual(storage.history_for_user(222), [])
+            self.assertIsNone(storage.get(job))
+            storage.db.close()
+
+    def test_admin_delete_user_waits_for_active_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = Storage(Path(directory) / "bot.sqlite")
+            job = storage.add_job(223, "https://youtube.com/watch?v=abcdefghijk", "video",
+                                  {"id": "abcdefghijk"}, "video:360", 1, requester_id=223)
+            storage.update(job, status="downloading")
+            self.assertIsNone(storage.delete_user(223))
+            self.assertFalse(storage.user_is_blocked(223))
+            storage.db.close()
+
+    def test_clip_range_supports_hour_timestamps(self):
+        self.assertEqual(parse_clip_range("01:03:03-01:05:03"), (3783, 3903))
+        self.assertEqual(parse_clip_range("1:03:03-1:05:03"), (3783, 3903))
+        with self.assertRaises(ValueError):
+            parse_clip_range("1:06:35-1:05:51")
+
+    def test_instagram_metadata_retries_three_times_with_status(self):
+        waiting = SimpleNamespace(edit_text=AsyncMock())
+        failure = MediaError("Instagram не отдал данные ролика.", code="instagram_retryable")
+        with patch.object(app_module, "_fetch_metadata_locked",
+                          new=AsyncMock(side_effect=[failure, failure, {"id": "reel"}])) as fetch, \
+             patch.object(app_module.asyncio, "sleep", new=AsyncMock()) as sleep:
+            result = asyncio.run(app_module.fetch_metadata(
+                "https://www.instagram.com/reel/Example/", waiting, "ru"))
+        self.assertEqual(result, {"id": "reel"})
+        self.assertEqual(fetch.await_count, 3)
+        self.assertEqual(sleep.await_count, 2)
+        self.assertIsNone(fetch.await_args_list[0].args[3])
+        self.assertIsNotNone(fetch.await_args_list[1].args[3])
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [20, 40])
+        self.assertIn("2 из 3 через 20 секунд", waiting.edit_text.await_args_list[0].args[0])
+        self.assertIn("3 из 3 через 40 секунд", waiting.edit_text.await_args_list[1].args[0])
+
+    def test_instagram_final_429_error_is_shown_to_user(self):
+        failure = MediaError("Instagram не отдал данные ролика. Попробуйте позже.",
+                             diagnostic="HTTP Error 429: Too Many Requests",
+                             code="instagram_retryable")
+        with patch.object(app_module, "_fetch_metadata_locked",
+                          new=AsyncMock(side_effect=[failure, failure, failure])), \
+             patch.object(app_module.asyncio, "sleep", new=AsyncMock()):
+            with self.assertRaises(MediaError) as raised:
+                asyncio.run(app_module.fetch_metadata("https://www.instagram.com/reel/Example/"))
+        self.assertEqual(str(raised.exception),
+                         "Instagram не отдал данные ролика. Попробуйте позже.\n--\nHTTP 429 Too Many Requests")
+
+    def test_instagram_login_error_is_not_retried(self):
+        failure = MediaError("Нужен вход в аккаунт")
+        with patch.object(app_module, "_fetch_metadata_locked",
+                          new=AsyncMock(side_effect=failure)) as fetch, \
+             patch.object(app_module.asyncio, "sleep", new=AsyncMock()) as sleep:
+            with self.assertRaises(MediaError):
+                asyncio.run(app_module.fetch_metadata(
+                    "https://www.instagram.com/stories/example/123/"))
+        self.assertEqual(fetch.await_count, 1)
+        sleep.assert_not_awaited()
+
+    def test_completed_video_edit_opens_clip_flow(self):
+        info = {"formats": [{"width": 640, "height": 360, "vcodec": "h264", "acodec": "aac", "ext": "mp4"}]}
+        row = {"owner_id": 1, "requester_id": 1, "status": "sent",
+               "selection": "video:360", "metadata": json.dumps(info)}
+        fake_storage = SimpleNamespace(get=lambda _job_id: row,
+                                       settings=lambda _user_id: {"language": "ru"},
+                                       set_prompt=MagicMock())
+        message = SimpleNamespace(chat=SimpleNamespace(id=1), answer=AsyncMock())
+        query = SimpleNamespace(data="videoedit:job1", from_user=SimpleNamespace(id=1),
+                                message=message, answer=AsyncMock())
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "callback_allowed", return_value=True):
+            asyncio.run(app_module.video_edit_button(query))
+            self.assertTrue(message.answer.await_args.kwargs["reply_markup"].inline_keyboard)
+            query.data = "clipfmt:job1:v360"
+            asyncio.run(app_module.request_clip_range(query))
+        self.assertEqual(fake_storage.set_prompt.call_args.args[:3], (1, "clip_range", "job1"))
+        self.assertEqual(fake_storage.set_prompt.call_args.args[3]["selection"], "video:360")
+
+    def test_access_approval_shows_saved_name_and_username(self):
+        fake_storage = SimpleNamespace(
+            access_status=lambda _user_id: "pending",
+            access_request=lambda _user_id: {"first_name": "Имя <Тест>", "username": "example_user"},
+            approve_user=MagicMock(),
+        )
+        message = SimpleNamespace(chat=SimpleNamespace(type="private"), edit_text=AsyncMock())
+        query = SimpleNamespace(data="access:approve:123", from_user=SimpleNamespace(id=1),
+                                message=message, answer=AsyncMock())
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "bot", SimpleNamespace(send_message=AsyncMock()), create=True), \
+             patch.object(app_module, "is_owner", return_value=True), \
+             patch.object(app_module, "APPROVED_USER_IDS", set()):
+            asyncio.run(app_module.access_decision_callback(query))
+        self.assertEqual(message.edit_text.await_args.args[0],
+                         "Доступ одобрен для Имя &lt;Тест&gt; (@example_user) (ID 123).")
+        self.assertEqual(message.edit_text.await_args.kwargs["parse_mode"], "HTML")
+
+    def test_instagram_metadata_retries_with_browser_client(self):
+        first = MagicMock()
+        first.__enter__.return_value.extract_info.side_effect = DownloadError("temporary API refusal")
+        second = MagicMock()
+        second.__enter__.return_value.extract_info.return_value = {
+            "id": "DfhmcZcIzjw", "title": "Reel", "formats": []}
+        with patch("media_bot.media.downloader.socket.getaddrinfo", return_value=[
+                (None, None, None, None, ("8.8.8.8", 443))]), \
+             patch("media_bot.media.downloader.yt_dlp.YoutubeDL", side_effect=[first, second]) as ytdl:
+            info = extract_metadata("https://www.instagram.com/reel/DfhmcZcIzjw/")
+        self.assertEqual(info["id"], "DfhmcZcIzjw")
+        self.assertEqual(ytdl.call_args_list[1].args[0]["impersonate"].client, "chrome")
+
+    def test_instagram_failure_keeps_both_attempts_in_diagnostic(self):
+        first = MagicMock()
+        first.__enter__.return_value.extract_info.side_effect = DownloadError("first refusal")
+        second = MagicMock()
+        second.__enter__.return_value.extract_info.side_effect = DownloadError("second refusal")
+        with patch("media_bot.media.downloader.socket.getaddrinfo", return_value=[
+                (None, None, None, None, ("8.8.8.8", 443))]), \
+             patch("media_bot.media.downloader.yt_dlp.YoutubeDL", side_effect=[first, second]):
+            with self.assertRaises(MediaError) as raised:
+                extract_metadata("https://www.instagram.com/reel/DfhmcZcIzjw/")
+        self.assertIn("first refusal", raised.exception.diagnostic)
+        self.assertIn("second refusal", raised.exception.diagnostic)
+
+    def test_instagram_story_login_error_is_specific(self):
+        first = MagicMock()
+        first.__enter__.return_value.extract_info.side_effect = DownloadError("You need to log in")
+        second = MagicMock()
+        second.__enter__.return_value.extract_info.side_effect = DownloadError("You need to log in")
+        with patch("media_bot.media.downloader.socket.getaddrinfo", return_value=[
+                (None, None, None, None, ("8.8.8.8", 443))]), \
+             patch("media_bot.media.downloader.yt_dlp.YoutubeDL", side_effect=[first, second]):
+            with self.assertRaises(MediaError) as raised:
+                extract_metadata("https://www.instagram.com/stories/piano.skill/4027359548557527039/")
+        self.assertIn("нужен вход в аккаунт", str(raised.exception))
+        self.assertIn("You need to log in", raised.exception.diagnostic)
+
+    def test_audio_caption_keeps_metadata_without_video_description(self):
+        info = {"webpage_url": "https://example.com/video", "thumbnail": "https://cdn.example.com/full.jpg",
+                "upload_date": "20260320",
+                "duration": 172, "view_count": 685700, "like_count": 35200,
+                "comment_count": 1500, "channel_follower_count": 18700,
+                "description": "Barajatr is out now\nDirected by someone"}
+        row = {"metadata": json.dumps(info), "requester_id": 1, "owner_id": 1,
+               "selection": "audio:m4a", "title": "dudeontheguitar x dododowson - Barajatr",
+               "url": "https://example.com/video"}
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {
+            "hide_title": 0, "hide_meta": 0, "hide_description": 0,
+            "collapse_description": 0})
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            caption, rest = app_module.result_caption(row, int(2.7 * 1024**2))
+            video_caption, video_rest = app_module.result_caption(
+                {**row, "selection": "video:720"}, int(2.7 * 1024**2))
+        self.assertIn("Mar 20, 2026 · 00:02:52", caption)
+        self.assertIn("35.2K likes · 1.5K comments", caption)
+        self.assertIn("<code>example.com → Telegram</code>", caption)
+        self.assertIn('<a href="https://cdn.example.com/full.jpg">#</a>', caption)
+        self.assertNotIn("685.7K views", caption)
+        self.assertNotIn("18.7K subscribers", caption)
+        self.assertIn("<i>M4A [2.7 МБ]</i>", caption)
+        self.assertNotIn("Barajatr is out now", caption)
+        self.assertEqual(rest, "")
+        self.assertIn("Barajatr is out now", video_caption + video_rest)
+        self.assertNotIn("Ссылка на файл", video_caption)
+
+    def test_admin_users_include_pending_approved_and_message_only_users(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = Storage(Path(directory) / "bot.sqlite")
+            storage.request_access(101, "pending_user", "Pending")
+            storage.request_access(102, "approved_user", "Approved")
+            storage.approve_user(102)
+            storage.db.execute(
+                "INSERT INTO message_log(user_id,username,message_type,body,created_at) VALUES(?,?,?,?,?)",
+                (103, "message_user", "text", "hello", int(time.time())),
+            )
+            storage.db.commit()
+            rows = {row["user_id"]: row for row in storage.admin_users()}
+            self.assertEqual(rows[101]["status"], "pending")
+            self.assertEqual(rows[102]["status"], "approved")
+            self.assertEqual(rows[103]["username"], "message_user")
+            self.assertEqual(rows[103]["messages"], 1)
+            self.assertEqual(len(storage.admin_users(0, 2)), 2)
+
+    def test_maintenance_notice_only_for_download_request(self):
+        message = SimpleNamespace(
+            chat=SimpleNamespace(type="private", id=1),
+            from_user=SimpleNamespace(id=1),
+            text="https://example.com/video", answer=AsyncMock(),
+        )
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {"language": "ru"})
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "maintenance_active", return_value=True):
+            asyncio.run(app_module.receive_url(message))
+        message.answer.assert_awaited_once_with(tr("ru", "maintenance_download"))
+
+    def test_yandex_access_status_distinguishes_refusal_from_other_network_errors(self):
+        for status in (401, 403, 451):
+            error = RuntimeError("metadata failed")
+            error.__cause__ = RuntimeError(f"Unavailable ({status}): response")
+            self.assertEqual(_yandex_access_status(error), str(status))
+        error = RuntimeError("metadata failed")
+        error.__cause__ = RuntimeError("Too Many Requests (429): response")
+        self.assertIsNone(_yandex_access_status(error))
+
+    def test_yandex_access_alert_is_limited_to_once_per_day(self):
+        fake_bot = SimpleNamespace(send_message=AsyncMock())
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {"language": "ru"})
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(app_module, "bot", fake_bot, create=True), \
+                 patch.object(app_module, "storage", fake_storage, create=True), \
+                 patch.object(app_module, "OWNER_ID", 1), \
+                 patch.object(app_module, "YANDEX_ACCESS_ALERT_FILE", Path(directory) / "alert"):
+                asyncio.run(app_module.notify_yandex_access_problem())
+                asyncio.run(app_module.notify_yandex_access_problem())
+        fake_bot.send_message.assert_awaited_once()
+
     def test_bug_report_photo_is_saved_as_open_ticket(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BugReportStore(Path(directory) / "bugreports")
@@ -62,6 +320,46 @@ class BotRegressions(unittest.TestCase):
             self.assertEqual(store.description(1), "Повторяется прогресс")
             self.assertEqual((store.folder(1) / "screenshot.jpg").read_bytes(), b"image")
             self.assertIn("BR-000001", message.answer.await_args.args[0])
+
+    def test_bug_report_photo_needs_only_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = BugReportStore(Path(directory) / "bugreports")
+            message = SimpleNamespace(
+                chat=SimpleNamespace(type="private", id=1),
+                from_user=SimpleNamespace(id=1), caption="#bugreport",
+                photo=[SimpleNamespace(file_id="photo-id", file_size=5)], document=None,
+                message_id=26, answer=AsyncMock(),
+            )
+
+            async def download(_file_id, destination):
+                Path(destination).write_bytes(b"image")
+
+            fake_bot = SimpleNamespace(download=AsyncMock(side_effect=download))
+            fake_storage = SimpleNamespace(settings=lambda _user_id: {"language": "ru"})
+            with patch.object(app_module, "bug_reports", store), \
+                 patch.object(app_module, "storage", fake_storage, create=True), \
+                 patch.object(app_module, "bot", fake_bot, create=True), \
+                 patch.object(app_module, "OWNER_ID", 1):
+                asyncio.run(app_module.receive_bug_report_media(message))
+                heading, listing = app_module.bug_report_list_screen("ru", "active", 0)
+            self.assertEqual(store.description(1), "")
+            self.assertIn("BR-000001", message.answer.await_args.args[0])
+            self.assertIn("Без описания", listing.inline_keyboard[0][0].text)
+
+    def test_bug_report_list_shows_status_emoji(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = BugReportStore(Path(directory) / "bugreports")
+            for status in ("open", "in_progress", "closed"):
+                report = store.create_pending(status, chat_id=1, message_id=1)
+                (store.folder(report["number"]) / "screenshot.jpg").write_bytes(b"image")
+                store.finalize(report["number"], "screenshot.jpg")
+                store.set_status(report["number"], status)
+            with patch.object(app_module, "bug_reports", store):
+                _, listing = app_module.bug_report_list_screen("ru", "all", 0)
+            labels = [row[0].text for row in listing.inline_keyboard[:3]]
+        self.assertTrue(any(label.startswith("🔴 ") for label in labels))
+        self.assertTrue(any(label.startswith("🟡 ") for label in labels))
+        self.assertTrue(any(label.startswith("✅ ") for label in labels))
 
     def test_admin_bug_report_view_has_status_controls(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -101,9 +399,9 @@ class BotRegressions(unittest.TestCase):
             ("en", "🎵 Yandex Music · connected", "🎵 Yandex Music · not connected"),
         ):
             with patch.dict(os.environ, {"YANDEX_MUSIC_TOKEN": "test-token"}):
-                self.assertEqual(admin_buttons(language).inline_keyboard[2][0].text, connected)
+                self.assertIn(connected, [button.text for row in admin_buttons(language).inline_keyboard for button in row])
             with patch.dict(os.environ, {"YANDEX_MUSIC_TOKEN": ""}):
-                self.assertEqual(admin_buttons(language).inline_keyboard[2][0].text, disconnected)
+                self.assertIn(disconnected, [button.text for row in admin_buttons(language).inline_keyboard for button in row])
 
     def test_download_capacity_distinguishes_file_limit_from_disk_reserve(self):
         configured = available_file_limit(MAX_JOB_BYTES + MIN_FREE_BYTES + 1)
@@ -125,6 +423,58 @@ class BotRegressions(unittest.TestCase):
         row["title"] = "Messer Fur Frau Muller - Лучшая девушка в СССР"
         self.assertEqual(audio_output_title(row, info),
                          "Messer Fur Frau Muller - Лучшая девушка в СССР")
+
+    def test_audio_reedit_replaces_previous_compact_range(self):
+        row = {"title": "Антоха МС - БРЕХНЯ (МУЗ.ЛИТ) – [0114-0129m]"}
+        info = {"_audio_edit": {"start": 74, "end": 89}}
+        self.assertEqual(audio_output_title(row, info),
+                         "Антоха МС - БРЕХНЯ (МУЗ.ЛИТ) – [0114-0129m]")
+
+    def test_yandex_card_and_download_status_show_artist_before_track(self):
+        info = {"title": "Драма (песня из к/ф «Сегодня, завтра, навсегда»)",
+                "channel": "Grisha Urgant", "duration": 242,
+                "webpage_url": "https://music.yandex.ru/track/1", "formats": []}
+        expected = "Grisha Urgant - Драма (песня из к/ф «Сегодня, завтра, навсегда»)"
+        card = app_module.card_text(info)
+        self.assertIn(expected, card)
+        self.assertEqual(card.count("Grisha Urgant"), 1)
+        row = {"title": info["title"], "metadata": json.dumps(info), "selection": "audio:mp3",
+               "requester_id": 1, "owner_id": 1, "url": info["webpage_url"],
+               "status": "downloading", "status_message_id": None}
+        fake_storage = SimpleNamespace(get=lambda _job_id: row, update=MagicMock())
+        fake_bot = SimpleNamespace(send_message=AsyncMock(
+            return_value=SimpleNamespace(message_id=10)))
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "bot", fake_bot, create=True), \
+             patch.object(app_module, "is_owner", return_value=True):
+            asyncio.run(app_module.change_status("job", f"{info['title']}\n\nФормат: MP3\nСкачивание", force=True))
+        args, kwargs = fake_bot.send_message.await_args
+        self.assertTrue(args[1].startswith(expected + "\nmusic.yandex.ru → Telegram\n\nФормат: MP3"))
+        self.assertEqual(kwargs["entities"][0].length,
+                         len(expected.encode("utf-16-le")) // 2)
+        source_entity = next(entity for entity in kwargs["entities"] if entity.type == "code")
+        self.assertEqual(source_entity.length,
+                         len("music.yandex.ru → Telegram".encode("utf-16-le")) // 2)
+
+    def test_card_links_hash_to_preview_and_hides_author_and_views(self):
+        info = {"title": "Пост", "webpage_url": "https://www.instagram.com/reel/abc/",
+                "thumbnail": "https://cdn.example.com/large.jpg", "view_count": 1234,
+                "channel": "Автор", "channel_follower_count": 9999,
+                "formats": [{"height": 720, "width": 1280, "vcodec": "h264",
+                             "acodec": "aac", "ext": "mp4", "filesize": 1000}]}
+        card = app_module.card_text(info)
+        self.assertIn('<a href="https://cdn.example.com/large.jpg">#</a>', card)
+        self.assertNotIn("views", card)
+        self.assertNotIn("Автор", card)
+        self.assertNotIn("subscribers", card)
+
+    def test_twitch_card_only_offers_timed_clip(self):
+        info = {"webpage_url": "https://www.twitch.tv/videos/2933626360",
+                "formats": [{"height": 720, "width": 1280, "vcodec": "h264",
+                             "acodec": "aac", "ext": "mp4"}]}
+        buttons = app_module.card_buttons("twitch-job", info)
+        self.assertEqual(len(buttons.inline_keyboard), 1)
+        self.assertEqual(buttons.inline_keyboard[0][0].callback_data, "clip:twitch-job")
 
     def test_yandex_download_stream_writes_chunks(self):
         with tempfile.TemporaryDirectory() as directory:

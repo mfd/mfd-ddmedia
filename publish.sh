@@ -10,7 +10,7 @@ if [[ ! "$version" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; the
   exit 1
 fi
 
-remote="aiagent@88.218.93.204"
+remote="mfd-bot"
 temporary_dir="$(mktemp -d)"
 trap 'rm -rf "$temporary_dir"' EXIT
 archive="$temporary_dir/media-bot-release-$version.tar.gz"
@@ -25,9 +25,8 @@ else
 fi
 tar -czf "$archive" -C "$project_dir" \
   main.py notify.py yandex_auth.py deploy.sh deploy_remote.sh publish.sh CHANGELOG.txt \
-  README.md INSTALLATION.md DEPLOYMENT.md TRANSCRIPTION_PRD.md \
-  AGENTS.md CLAUDE.md BUGREPORTS.md bugreports_cli.py \
-  config.example.env requirements.txt media_bot tests specs
+  README.md INSTALLATION.md AGENTS.md bugreports_cli.py \
+  config.example.env requirements.txt media_bot tests
 
 scp -O -o ConnectTimeout=15 "$archive" "$project_dir/deploy_remote.sh" "$remote:/home/aiagent/"
 ssh -o ConnectTimeout=15 -tt "$remote" "bash /home/aiagent/deploy_remote.sh '$version'"

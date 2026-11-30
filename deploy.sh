@@ -4,6 +4,9 @@ set -euo pipefail
 export BOT_ENV_FILE="${1:?Pass the private env file path as the first argument}"
 cd "$(dirname "$0")"
 "${BOT_PYTHON:?Set BOT_PYTHON in the environment}" -m compileall -q .
+maintenance_file="${DATA_DIR:?Set DATA_DIR in the environment}/maintenance"
+touch "$maintenance_file"
+trap 'rm -f "$maintenance_file"' EXIT
 python3 notify.py '🔧 В боте ведутся технические работы. Скачивание временно приостановлено; сообщу, когда бот снова заработает.'
 restart_count_before="$(systemctl show media-bot.service -p NRestarts --value)"
 if ! sudo systemctl restart media-bot.service; then

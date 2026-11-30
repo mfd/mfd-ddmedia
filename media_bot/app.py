@@ -27,6 +27,8 @@ from .i18n import tr
 from .web.links import public_path, start_server
 from .media.downloader import MediaError, estimated_size, is_portrait, normalize_media_url, offered_heights
 from .media.filenames import audio_filename
+from .media.tags import audio_tag_values, write_audio_tags
+from .media.search import candidates as search_candidates
 from .data.storage import Storage
 from .media.url_validation import validate_platform_url
 from .media.ranges import parse_clip_range, MAX_CLIP_SECONDS
@@ -51,6 +53,7 @@ LOCAL_API_URL = os.environ.get("LOCAL_API_URL", "").rstrip("/")
 MAX_JOB_BYTES = int(os.environ.get("MAX_JOB_BYTES", str(3 * 1024**3)))
 MIN_FREE_BYTES = int(os.environ.get("MIN_FREE_BYTES", str(1024**3)))
 CRITICAL_FREE_BYTES = 100 * 1024**2
+MAINTENANCE_FILE = DATA_DIR / "maintenance"
 TELEGRAM_FILE_LIMIT = 1_900_000_000
 LINK_TTL = 7200
 
@@ -68,15 +71,24 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.10.31.16.10"
+SCRIPT_VERSION = "2026.11.22.21.00"
+INSTAGRAM_METADATA_ATTEMPTS = 3
+INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
 BUG_REPORT_MAX_BYTES = 20 * 1024**2
-MAX_METADATA_OUTPUT = 512 * 1024
+MAX_METADATA_OUTPUT = 4 * 1024 * 1024
 MAX_QUEUE_LENGTH = 30
 MAX_METADATA_PENDING = 4
 MAX_WORKER_RSS_BYTES = int(os.environ.get("MAX_WORKER_RSS_BYTES", str(900 * 1024**2)))
 metadata_pending = 0
 yandex_auth_task: asyncio.Task | None = None
+YANDEX_ACCESS_ALERT_FILE = DATA_DIR / "yandex-access-alert-at"
+YANDEX_ACCESS_CHECK_INTERVAL = 6 * 3600
+YANDEX_ACCESS_ALERT_INTERVAL = 24 * 3600
+YANDEX_ACCESS_PROBES = (
+    "https://music.yandex.ru/album/39782170/track/146293183",
+    "https://music.yandex.ru/album/31867056/track/127570988",
+)
 
 
 def duration_label(seconds: float, language: str = "ru") -> str:
@@ -120,16 +132,7 @@ def job_language(row) -> str:
 def resource_status(language: str = "ru") -> str:
     disk = shutil.disk_usage(DATA_DIR)
     lines = [tr(language, "admin_disk", free=f"{disk.free / 1024**3:.1f}", total=f"{disk.total / 1024**3:.1f}")]
-    media_paths = (storage.db.execute(
-        "SELECT selection, file_path FROM jobs WHERE file_path IS NOT NULL "
-        "AND (selection LIKE 'video:%' OR selection LIKE 'audio:%')"
-    ).fetchall() if "storage" in globals() else [])
-    media_bytes = {"video": 0, "audio": 0}
-    for row in media_paths:
-        try:
-            media_bytes["audio" if row["selection"].startswith("audio:") else "video"] += Path(row["file_path"]).stat().st_size
-        except OSError:
-            continue
+    media_bytes = stored_media_bytes()
     media_total = media_bytes["audio"] + media_bytes["video"]
     lines.append(tr(language, "admin_media_total", size=storage_size_label(media_total)))
     lines.append(tr(language, "admin_media_audio", size=storage_size_label(media_bytes['audio'])))
@@ -158,16 +161,46 @@ async def fetch_metadata(url: str, waiting: Message | None = None, language: str
         raise MediaError("Очередь проверки ссылок заполнена. Попробуйте позже.")
     metadata_pending += 1
     try:
-        return await _fetch_metadata_locked(url, waiting, language)
+        is_instagram = (urlparse(url).hostname or "").lower() in {"instagram.com", "www.instagram.com"}
+        attempts = INSTAGRAM_METADATA_ATTEMPTS if is_instagram else 1
+        for attempt in range(1, attempts + 1):
+            status = (tr(language, "instagram_metadata_attempt", attempt=attempt, total=attempts)
+                      if is_instagram and attempt > 1 else None)
+            try:
+                return await _fetch_metadata_locked(url, waiting, language, status)
+            except MediaError as exc:
+                retryable = exc.code in {"instagram_retryable", "metadata_timeout"}
+                if not is_instagram or not retryable:
+                    raise
+                if attempt == attempts:
+                    if exc.diagnostic and re.search(r"\b429\b", exc.diagnostic):
+                        raise MediaError(
+                            f"{exc}\n--\nHTTP 429 Too Many Requests",
+                            diagnostic=exc.diagnostic, code=exc.code,
+                        ) from exc
+                    raise
+                retry_delay = INSTAGRAM_RETRY_DELAY * (2 ** (attempt - 1))
+                log.warning("Instagram metadata attempt %s/%s failed for %s: %s",
+                            attempt, attempts, _safe_log_url(url), exc.code)
+                if waiting:
+                    try:
+                        await waiting.edit_text(tr(language, "instagram_metadata_retry",
+                                                   attempt=attempt + 1, total=attempts,
+                                                   seconds=retry_delay))
+                    except Exception as update_error:
+                        log.warning("Could not update metadata retry status: %s",
+                                    type(update_error).__name__)
+                await asyncio.sleep(retry_delay)
     finally:
         metadata_pending -= 1
 
 
-async def _fetch_metadata_locked(url: str, waiting: Message | None = None, language: str = "ru") -> dict:
+async def _fetch_metadata_locked(url: str, waiting: Message | None = None, language: str = "ru",
+                                 status_text: str | None = None) -> dict:
     async with heavy_job_lock:
         if waiting:
             try:
-                await waiting.edit_text("Получаю данные о публикации…")
+                await waiting.edit_text(status_text or "Получаю данные о публикации…")
             except Exception as exc:
                 log.warning("Could not update metadata status: %s", type(exc).__name__)
         process = await asyncio.create_subprocess_exec(
@@ -208,7 +241,8 @@ async def _fetch_metadata_locked(url: str, waiting: Message | None = None, langu
             await terminate_process_group(process)
             await asyncio.gather(stderr_task, return_exceptions=True)
             if isinstance(exc, asyncio.TimeoutError):
-                raise MediaError("Источник слишком долго не отвечает. Попробуйте позже.") from exc
+                raise MediaError("Источник слишком долго не отвечает. Попробуйте позже.",
+                                 code="metadata_timeout") from exc
             raise
         if process.returncode != 0:
             log.error("Metadata worker exited with code %s for %s: %s", process.returncode,
@@ -226,10 +260,24 @@ async def _fetch_metadata_locked(url: str, waiting: Message | None = None, langu
             if payload.get("error_code") == "yandex_not_configured":
                 raise MediaError(tr(language, "yandex_unavailable"), code="yandex_not_configured")
             if payload.get("error_code") == "yandex_metadata_error":
-                raise MediaError(tr(language, "yandex_metadata_error"))
+                raise MediaError(tr(language, "yandex_metadata_error"),
+                                 suggestion_url=payload.get("youtube_search_url"))
+            if payload.get("error_code") == "yandex_access_error":
+                raise MediaError(tr(language, "yandex_access_error"),
+                                 diagnostic=payload.get("diagnostic", ""),
+                                 code="yandex_access_error",
+                                 suggestion_url=payload.get("youtube_search_url"))
             if payload.get("error_code") == "spotify_unavailable":
-                raise MediaError(tr(language, "spotify_unavailable"))
-            raise MediaError(str(payload.get("error") or "Не удалось получить данные."))
+                suggestions = []
+                if payload.get("youtube_search_url") and payload.get("yandex_search_url"):
+                    suggestions = [
+                        (tr(language, "spotify_search_youtube"), payload["youtube_search_url"]),
+                        (tr(language, "spotify_search_yandex"), payload["yandex_search_url"]),
+                    ]
+                raise MediaError(tr(language, "spotify_unavailable"), code="spotify_unavailable",
+                                 suggestion_urls=suggestions)
+            raise MediaError(str(payload.get("error") or "Не удалось получить данные."),
+                             code=payload.get("error_code"))
         return payload["info"]
 
 
@@ -330,6 +378,11 @@ def card_text(info: dict) -> str:
         return str(int(value))
 
     raw_title = str(info.get("title") or "Медиа").strip()
+    source_host = (urlparse(info.get("webpage_url") or info.get("url") or "").hostname or "").lower()
+    music_artist = str(info.get("channel") or "").strip() if source_host in {
+        "music.yandex.ru", "music.yandex.com", "www.music.yandex.ru", "www.music.yandex.com"} else ""
+    if music_artist:
+        raw_title = artist_track_title(raw_title, music_artist)
     embedded_stats = None
     # Facebook extractors sometimes prepend engagement data to the caption,
     # e.g. "21K views · 179 reactions | Post text". Keep the title link clean
@@ -340,7 +393,12 @@ def card_text(info: dict) -> str:
             and re.search(r"\breactions\b", title_stats.group("stats"), re.IGNORECASE)):
         embedded_stats = title_stats.group("stats").strip()
         raw_title = title_stats.group("title").strip()
-    lines = [linked(raw_title, info.get("webpage_url") or info.get("url"))]
+    heading = linked(raw_title, info.get("webpage_url") or info.get("url"))
+    preview = str(info.get("thumbnail") or "")
+    preview_parsed = urlparse(preview)
+    if preview_parsed.scheme in ("http", "https") and preview_parsed.hostname:
+        heading += f' <a href="{html.escape(preview, quote=True)}">#</a>'
+    lines = [heading]
     if embedded_stats:
         lines.append(embedded_stats)
     metrics = []
@@ -354,9 +412,6 @@ def card_text(info: dict) -> str:
     if info.get("duration"):
         duration = int(info["duration"])
         metrics.append(f"{duration // 3600:02d}:{duration // 60 % 60:02d}:{duration % 60:02d}")
-    views = count(info.get("view_count"))
-    if views is not None and not (embedded_stats and re.search(r"\bviews\b", embedded_stats, re.IGNORECASE)):
-        metrics.append(f"{views} views")
     if metrics:
         lines.append(" · ".join(metrics))
     reactions = []
@@ -368,11 +423,6 @@ def card_text(info: dict) -> str:
             reactions.append(f"{value} {label}")
     if reactions:
         lines.append(" · ".join(reactions))
-    if info.get("channel"):
-        lines.append(linked(info["channel"], info.get("channel_url")))
-    followers = count(info.get("channel_follower_count"))
-    if followers is not None:
-        lines.append(f"{followers} subscribers")
     lines.append("\n<b>Видео</b>")
     heights = offered_heights(info)
     orientation = ":portrait" if is_portrait(info) else ""
@@ -412,7 +462,21 @@ def storage_size_label(size: int) -> str:
         amount, unit = size / 1024**2, "Mb"
     else:
         amount, unit = size / 1024**3, "Gb"
-    return f"{amount:.1f}".rstrip("0").rstrip(".") + f" {unit}"
+    return f"{amount:.1f}".rstrip("0").rstrip(".") + unit
+
+
+def stored_media_bytes() -> dict[str, int]:
+    paths = (storage.db.execute(
+        "SELECT selection, file_path FROM jobs WHERE file_path IS NOT NULL "
+        "AND (selection LIKE 'video:%' OR selection LIKE 'audio:%')"
+    ).fetchall() if "storage" in globals() else [])
+    totals = {"video": 0, "audio": 0}
+    for row in paths:
+        try:
+            totals["audio" if row["selection"].startswith("audio:") else "video"] += Path(row["file_path"]).stat().st_size
+        except OSError:
+            continue
+    return totals
 
 
 def description_split_at(description: str, limit: int) -> int:
@@ -437,13 +501,31 @@ def description_chunks(description: str, limit: int = 3900):
         remaining = remaining[cut:].strip()
 
 
-async def send_description_continuation(chat_id: int, description: str, media_message_id: int) -> None:
+def linkify_youtube_chapters(description: str, url: str) -> str:
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if host not in {"youtube.com", "youtu.be", "youtube-nocookie.com"}:
+        return html.escape(description)
+    pattern = re.compile(r"(?m)^(\s*)(\d{1,3}:\d{2}:\d{2}|\d{1,2}:\d{2})(?=\s+\S)")
+    def link(match: re.Match) -> str:
+        stamp = match.group(2)
+        parts = [int(value) for value in stamp.split(":")]
+        seconds = parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else parts[0] * 60 + parts[1]
+        href = f"{url}{'&' if '?' in url else '?'}t={seconds}s"
+        return f'{match.group(1)}<a href="{html.escape(href, quote=True)}">{stamp}</a>'
+    escaped = html.escape(description)
+    # Escape first, then apply to the unchanged timestamp characters and whitespace.
+    return pattern.sub(link, escaped)
+
+
+async def send_description_continuation(chat_id: int, description: str, media_message_id: int,
+                                        source_url: str = "") -> None:
     for chunk in description_chunks(description):
-        await bot.send_message(chat_id, chunk, disable_web_page_preview=True,
+        await bot.send_message(chat_id, linkify_youtube_chapters(chunk, source_url), parse_mode="HTML",
+                               disable_web_page_preview=True,
                                reply_parameters=ReplyParameters(message_id=media_message_id))
 
 
-def result_caption(row, server_url: str, actual_size: int, *, include_server_link: bool = False) -> tuple[str, str]:
+def result_caption(row, actual_size: int) -> tuple[str, str]:
     info = json.loads(row["metadata"])
     settings = storage.settings(row["requester_id"] or row["owner_id"])
     is_audio = row["selection"].startswith("audio:")
@@ -459,6 +541,11 @@ def result_caption(row, server_url: str, actual_size: int, *, include_server_lin
     source = info.get("webpage_url") or row["url"]
     title = f'<a href="{html.escape(source, quote=True)}">{title}</a>'
     lines = [] if settings["hide_title"] else [title]
+    if not settings["hide_title"]:
+        preview = info.get("thumbnail")
+        if preview and urlparse(preview).scheme in ("http", "https"):
+            lines[0] += f' <a href="{html.escape(preview, quote=True)}">#</a>'
+        lines.append(f"<code>{html.escape(source_label(row['url']))} → Telegram</code>")
     date = str(info.get("upload_date") or "")
     metrics = []
     if len(date) == 8 and date.isdigit():
@@ -470,11 +557,6 @@ def result_caption(row, server_url: str, actual_size: int, *, include_server_lin
     if info.get("duration"):
         seconds = int(info["duration"])
         metrics.append(f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}")
-    for key, label in (("view_count", "views"),):
-        value = info.get(key)
-        if isinstance(value, (int, float)):
-            amount = f"{value / 1_000:.1f}K" if value >= 1_000 else str(int(value))
-            metrics.append(f"{amount} {label}")
     if metrics and not settings["hide_meta"]:
         lines.append(" · ".join(metrics))
     reactions = []
@@ -485,18 +567,6 @@ def result_caption(row, server_url: str, actual_size: int, *, include_server_lin
             reactions.append(f"{amount} {label}")
     if reactions and not settings["hide_meta"]:
         lines.append(" · ".join(reactions))
-    # For audio, the artist is already part of the linked ``Artist - Track`` title.
-    channel = None if is_audio else info.get("channel")
-    if channel and not settings["hide_meta"]:
-        channel_url = info.get("channel_url")
-        safe_channel = html.escape(str(channel)[:100])
-        if channel_url and urlparse(channel_url).scheme in ("http", "https"):
-            safe_channel = f'<a href="{html.escape(channel_url, quote=True)}">{safe_channel}</a>'
-        lines.append(safe_channel)
-    followers = info.get("channel_follower_count")
-    if isinstance(followers, (int, float)) and not settings["hide_meta"]:
-        amount = f"{followers / 1_000:.1f}K" if followers >= 1_000 else str(int(followers))
-        lines.append(f"{amount} subscribers")
     selection = row["selection"]
     if selection.startswith("video:"):
         quality = selection.split(":")[1]
@@ -506,21 +576,17 @@ def result_caption(row, server_url: str, actual_size: int, *, include_server_lin
     if not settings["hide_meta"]:
         lines.append(f"<i>{html.escape(label)} [{actual_size / 1024**2:.1f} МБ]</i>")
     header = "\n".join(lines)
-    description = "" if settings["hide_description"] else str(info.get("description") or "").strip()
-    download_line = (f'<a href="{html.escape(server_url, quote=True)}">Ссылка на файл</a>'
-                     if server_url and include_server_link else "")
+    description = "" if is_audio or settings["hide_description"] else str(info.get("description") or "").strip()
     if not description:
-        return header + (("\n\n" if header else "") + download_line if download_line else ""), ""
+        return header, ""
     visible_header = html.unescape(re.sub(r"<[^>]*>", "", header))
-    available = max(0, 980 - len(visible_header) - len("Ссылка на файл") - 4)
+    available = max(0, 980 - len(visible_header) - 4)
     cut = description_split_at(description, available)
     first = description[:cut].rstrip()
-    shown = html.escape(first)
+    shown = linkify_youtube_chapters(first, source)
     if shown and settings["collapse_description"] and len(description) <= available:
         shown = f"<blockquote expandable>{shown}</blockquote>"
     caption = header + (("\n\n" if header else "") + shown if shown else "")
-    if download_line:
-        caption += "\n\n" + download_line
     return caption, description[cut:].lstrip()
 
 
@@ -540,14 +606,19 @@ def compact_audio_range(start: int, end: int) -> str:
     return f"[{stamp(start)}-{stamp(end)}m]"
 
 
+def artist_track_title(title: str, artist: str) -> str:
+    if artist and artist.casefold() not in title.casefold():
+        return f"{artist} - {title}"
+    return title
+
+
 def audio_output_title(row, info: dict) -> str:
     artist = str(info.get("channel") or "").strip()
-    title = str(row["title"] or "media").strip()
-    if artist and artist.casefold() not in title.casefold():
-        title = f"{artist} - {title}"
+    title = artist_track_title(str(row["title"] or "media").strip(), artist)
     edit = info.get("_audio_edit") or {}
     start, end = int(edit.get("start") or 0), int(edit.get("end") or 0)
     if end > start:
+        title = re.sub(r"\s+–\s+\[\d{4}-\d{4}m\]$", "", title)
         title += f" – {compact_audio_range(start, end)}"
     return title
 
@@ -560,6 +631,9 @@ def progress_bar(amount: int, total: int | None) -> str:
 
 def card_buttons(job_id: str, info: dict, language: str = "ru") -> InlineKeyboardMarkup:
     heights = offered_heights(info)
+    source_host = (urlparse(info.get("webpage_url") or info.get("url") or "").hostname or "").lower()
+    if source_host in {"twitch.tv", "www.twitch.tv"}:
+        return keyboard([[(tr(language, "clip_button"), f"clip:{job_id}")]])
     rows = [[(f"{height}p", f"sel:{job_id}:v{height}") for height in heights[i:i + 3]]
             for i in range(0, len(heights), 3)]
     if not heights and any(f.get("vcodec") not in (None, "none") for f in info.get("formats", [])):
@@ -568,6 +642,54 @@ def card_buttons(job_id: str, info: dict, language: str = "ru") -> InlineKeyboar
     if heights or any(f.get("vcodec") not in (None, "none") for f in info.get("formats", [])):
         rows.append([(tr(language, "clip_button"), f"clip:{job_id}")])
     return keyboard(rows)
+
+
+def playlist_screen(job_id: str, info: dict, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    tracks = info["tracks"]
+    pages = max(1, (len(tracks) + 9) // 10)
+    page = max(0, min(page, pages - 1))
+    title = html.escape(str(info["title"]))
+    lines = [f"<b>{title}</b>", f"Треков: {len(tracks)} · Страница {page + 1}/{pages}",
+             "Выберите трек или скачайте весь плейлист:"]
+    rows = []
+    for index in range(page * 10, min((page + 1) * 10, len(tracks))):
+        track = tracks[index]
+        label = f"{index + 1}. {track['artist']} - {track['title']}" if track["artist"] else f"{index + 1}. {track['title']}"
+        rows.append([(label[:64], f"pl:{job_id}:track:{index}")])
+    navigation = []
+    if page:
+        navigation.append(("← Назад", f"pl:{job_id}:page:{page - 1}"))
+    if page + 1 < pages:
+        navigation.append(("Далее →", f"pl:{job_id}:page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("Скачать все M4A", f"pl:{job_id}:all:m4a"),
+                 ("Скачать все MP3", f"pl:{job_id}:all:mp3")])
+    return "\n".join(lines), keyboard(rows)
+
+
+def playlist_batch_text(batch) -> str:
+    total = len(json.loads(batch["tracks"]))
+    if batch["status"] == "complete":
+        state = "Готово"
+    elif batch["status"] == "cancelled":
+        state = "Остановлено"
+    elif batch["status"] == "paused":
+        state = "Приостановлено после ошибок. Проверьте доступ Яндекс Музыки и нажмите «Продолжить»."
+    else:
+        state = "Скачивание идёт; треки придут отдельными аудиофайлами"
+    return (f"Плейлист: {html.escape(batch['title'])}\n"
+            f"{state}\n"
+            f"Обработано: {batch['sent_count'] + batch['failed_count']}/{total} · "
+            f"скачано: {batch['sent_count']} · ошибок: {batch['failed_count']}")
+
+
+def playlist_batch_buttons(batch) -> InlineKeyboardMarkup | None:
+    if batch["status"] == "active":
+        return keyboard([[("Остановить", f"pl:batch:stop:{batch['id']}")]])
+    if batch["status"] == "paused":
+        return keyboard([[("Продолжить", f"pl:batch:resume:{batch['id']}")]])
+    return None
 
 
 def clip_format_buttons(job_id: str, info: dict, language: str) -> InlineKeyboardMarkup:
@@ -594,7 +716,8 @@ def is_owner(user_id: int | None) -> bool:
 
 
 def allowed(user_id: int | None) -> bool:
-    return is_owner(user_id) or (user_id is not None and user_id in APPROVED_USER_IDS)
+    return (is_owner(user_id) or (user_id is not None and not storage.user_is_blocked(user_id)
+                                  and user_id in APPROVED_USER_IDS))
 
 
 def chat_allowed(chat_id: int, user_id: int | None) -> bool:
@@ -608,8 +731,18 @@ def callback_allowed(query: CallbackQuery, row) -> bool:
                 and chat_allowed(query.message.chat.id, query.from_user.id))
 
 
+def clip_source_available(row) -> bool:
+    return bool(row and (row["status"] == "awaiting_selection" or
+                         (row["status"] in {"sent", "link_only"}
+                          and str(row["selection"]).startswith("video:"))))
+
+
 def disk_critical() -> bool:
     return shutil.disk_usage(DATA_DIR).free < CRITICAL_FREE_BYTES
+
+
+def maintenance_active() -> bool:
+    return MAINTENANCE_FILE.exists()
 
 
 def available_file_limit(free_bytes: int) -> int:
@@ -644,14 +777,25 @@ async def change_status(job_id: str, text: str, *, force: bool = False, link_url
         return
     if not is_owner(row["requester_id"] or row["owner_id"]):
         link_url = ""
-    if not text.startswith(row["title"] + "\n\n"):
-        text = row["title"] + "\n\n" + text.removeprefix(row["title"]).lstrip("\n")
+    display_title = (audio_output_title(row, json.loads(row["metadata"]))
+                     if row["selection"].startswith("audio:") else row["title"])
+    if text.startswith(display_title + "\n\n"):
+        body = text[len(display_title) + 2:]
+    else:
+        body = text.removeprefix(row["title"]).lstrip("\n")
+    source_line = f"{source_label(row['url'])} → Telegram"
+    text = f"{display_title}\n{source_line}\n\n{body}"
     last_progress[job_id] = now
     entities: list[MessageEntity] = []
-    if text.startswith(row["title"]):
+    if text.startswith(display_title):
         entities.append(MessageEntity(type="text_link", offset=0,
-                                      length=len(row["title"].encode("utf-16-le")) // 2,
+                                      length=len(display_title.encode("utf-16-le")) // 2,
                                       url=row["url"]))
+    entities.append(MessageEntity(
+        type="code",
+        offset=len((display_title + "\n").encode("utf-16-le")) // 2,
+        length=len(source_line.encode("utf-16-le")) // 2,
+    ))
     if link_url:
         prefix = text + "\n"
         entities.append(MessageEntity(type="text_link", offset=len(prefix.encode("utf-16-le")) // 2,
@@ -711,6 +855,27 @@ def settings_buttons(language: str, settings: dict) -> InlineKeyboardMarkup:
     return keyboard(rows)
 
 
+def source_label(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    path = parsed.path.lower().strip("/").split("/")
+    if host == "instagram.com":
+        if path and path[0] == "stories":
+            return "Instagram Stories"
+        if path and path[0] in {"reel", "reels"}:
+            return "Instagram Reels"
+        return "Instagram"
+    if host in {"youtube.com", "youtu.be", "youtube-nocookie.com"} or host.endswith(".youtube.com"):
+        return "YouTube"
+    if host in {"soundcloud.com", "on.soundcloud.com"}:
+        return "SoundCloud"
+    if host in {"mixcloud.com", "on.mixcloud.com"}:
+        return "Mixcloud"
+    if host in {"twitch.tv", "clips.twitch.tv"}:
+        return "Twitch"
+    return host or "Источник"
+
+
 def files_view(user_id: int, language: str, kind: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     kind = kind if kind in {"all", "audio", "video"} else "all"
     count = storage.user_file_count(user_id, kind)
@@ -730,17 +895,15 @@ def files_view(user_id: int, language: str, kind: str, page: int) -> tuple[str, 
         kind_label = row["selection"].replace("video:", "mp4 ").replace("audio:", "")
         lines.append(f'{index}. <a href="{source}">{title}</a>')
         details = [date]
-        channel = str(info.get("channel") or "").strip()
-        if channel:
-            details.append(html.escape(channel[:50]))
+        lines.append(f"<code>→ {html.escape(source_label(row['url']))}</code>")
         details.extend((size, html.escape(kind_label)))
         lines.append(" · ".join(details))
-        if (is_owner(user_id) and row["file_path"] and row["token"] and row["link_expires_at"]
+        if (is_owner(user_id) and row["status"] == "link_only" and row["file_path"] and row["token"] and row["link_expires_at"]
                 and row["link_expires_at"] > int(time.time()) and Path(row["file_path"]).is_file()
                 and PUBLIC_BASE_URL):
             file_link = html.escape(PUBLIC_BASE_URL + public_path(row), quote=True)
             lines.append(f'<a href="{file_link}">{tr(language, "file_link")}</a>')
-        elif is_owner(user_id):
+        elif is_owner(user_id) and row["status"] == "link_only":
             lines.append(tr(language, "link_expired"))
         lines.append("")
     buttons.append([
@@ -760,6 +923,42 @@ def files_view(user_id: int, language: str, kind: str, page: int) -> tuple[str, 
                                          callback_data="menu:clear:confirm")])
     buttons.append([InlineKeyboardButton(text=tr(language, "back"), callback_data="menu:home")])
     return "\n".join(lines)[:3900], InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def admin_user_files_view(user_id: int, language: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    count = storage.user_file_count(user_id)
+    page_count = max(1, (count + 7) // 8)
+    page = max(0, min(page, page_count - 1))
+    rows = storage.user_files(user_id, page * 8, 9)
+    lines = [tr(language, "files_heading"), tr(language, "files_retention"), "",
+             tr(language, "admin_user_files_heading", user_id=user_id)]
+    shown = 0
+    now = int(time.time())
+    for index, row in enumerate(rows[:8], start=page * 8 + 1):
+        title = html.escape(row["title"][:100])
+        source = html.escape(row["url"], quote=True)
+        title = f'<a href="{source}">{title}</a>'
+        lines.append(f"{index}. {title}")
+        lines.append(f"<code>→ {html.escape(source_label(row['url']))}</code>")
+        date = datetime.datetime.fromtimestamp(row["created_at"]).strftime("%d.%m.%Y · %H:%M")
+        kind = row["selection"].replace("video:", "mp4 ").replace("audio:", "")
+        lines.append(" · ".join((date, size_label(row["file_size"] or 0), html.escape(kind))))
+        shown += 1
+    if not shown:
+        lines.append(tr(language, "files_empty"))
+    buttons = []
+    if page_count > 1:
+        nav = []
+        if page:
+            nav.append((tr(language, "admin_newer"), f"adm:user_files:{user_id}:{page-1}"))
+        nav.append((f"{page + 1}/{page_count}", "adm:user_links_noop"))
+        if page + 1 < page_count:
+            nav.append((tr(language, "admin_older"), f"adm:user_files:{user_id}:{page+1}"))
+        buttons.append(nav)
+    buttons.extend([[(tr(language, "admin_user_links"), "adm:user_links")],
+                    [(tr(language, "admin_delete_user"), f"adm:user_delete:{user_id}")],
+                    [(tr(language, "admin_users"), "adm:users:0")]])
+    return "\n".join(lines)[:3900], keyboard(buttons)
 
 
 @router.message(CommandStart())
@@ -836,6 +1035,10 @@ async def access_decision_callback(query: CallbackQuery) -> None:
     if storage.access_status(target_id) != "pending":
         await query.answer(tr("ru", "access_already_handled"), show_alert=True)
         return
+    request = storage.access_request(target_id)
+    name = html.escape(str(request["first_name"] or "").strip()[:200]) if request else ""
+    username = html.escape(str(request["username"] or "").strip()[:100]) if request else ""
+    user_label = f"{name} (@{username})" if name and username else name or (f"@{username}" if username else "пользователь")
     if action == "approve":
         storage.approve_user(target_id)
         APPROVED_USER_IDS.add(target_id)
@@ -845,7 +1048,7 @@ async def access_decision_callback(query: CallbackQuery) -> None:
         storage.deny_access(target_id)
         await bot.send_message(target_id, tr("ru", "access_denied_user"))
         result_key = "access_denied_admin"
-    await query.message.edit_text(tr("ru", result_key, user_id=target_id))
+    await query.message.edit_text(tr("ru", result_key, user_id=target_id, name=user_label), parse_mode="HTML")
     await query.answer()
 
 
@@ -972,6 +1175,7 @@ def admin_buttons(language: str = "ru") -> InlineKeyboardMarkup:
                         else "admin_yandex_disconnected")
     rows = [
         [(tr(language, "admin_stats"), "adm:stats"), (tr(language, "admin_history"), "adm:history:0")],
+        [(tr(language, "admin_user_list"), "adm:users:0")],
         [(tr(language, "admin_files"), "adm:files:0")],
         [(tr(language, "admin_yandex_button", status=yandex_status), "adm:yandex")],
         [(tr(language, "admin_bug_reports"), "adm:bugs:active:0")],
@@ -998,9 +1202,11 @@ def bug_report_list_screen(language: str, filter_name: str, offset: int) -> tupl
     page = selected[offset:offset + 10]
     rows = []
     for report in page:
-        preview = " ".join(bug_reports.description(report["number"]).split())[:35]
+        preview = (" ".join(bug_reports.description(report["number"]).split())[:35]
+                   or tr(language, "bug_no_description"))
         label = tr(language, f"bug_status_{report['status']}")
-        rows.append([(f"{report['ticket']} · {label} · {preview}",
+        status_emoji = {"open": "🔴", "in_progress": "🟡", "closed": "✅"}[report["status"]]
+        rows.append([(f"{status_emoji} {report['ticket']} · {label} · {preview}",
                       f"adm:bug:{report['number']}:{filter_name}:{offset}")])
     navigation = []
     if offset:
@@ -1034,7 +1240,9 @@ def bug_report_detail_screen(language: str, ticket_id: int, filter_name: str,
     rows.append([(tr(language, "admin_back"), f"adm:bugs:{filter_name}:{offset}")])
     text = tr(language, "bug_detail_heading", ticket=report["ticket"],
               status=tr(language, f"bug_status_{report['status']}"),
-              created=report["created_at"]) + "\n\n" + description
+              created=report["created_at"])
+    if description:
+        text += "\n\n" + description
     return text, keyboard(rows)
 
 
@@ -1111,9 +1319,26 @@ async def admin_callback(query: CallbackQuery) -> None:
         status = tr(language, "admin_yandex_status_connected" if configured else "admin_yandex_status_disconnected")
         await query.message.edit_text(
             f"{tr(language, 'admin_yandex_heading')}\n\n{status}\n\n{tr(language, 'admin_yandex_instructions')}",
-            reply_markup=keyboard([[(tr(language, 'admin_yandex_connect'), 'adm:yandex_connect')],
+            reply_markup=keyboard([[(tr(language, 'admin_yandex_check'), 'adm:yandex_check')],
+                                  [(tr(language, 'admin_yandex_connect'), 'adm:yandex_connect')],
                                   [(tr(language, 'admin_back'), 'adm:back')]]),
         )
+    elif action == "yandex_check":
+        await query.answer()
+        try:
+            await fetch_metadata(YANDEX_ACCESS_PROBES[0], query.message, language)
+        except MediaError as exc:
+            await query.message.edit_text(
+                tr(language, "admin_yandex_check_failed", detail=str(exc)),
+                reply_markup=keyboard([[(tr(language, 'admin_yandex_check'), 'adm:yandex_check')],
+                                      [(tr(language, 'admin_back'), 'adm:yandex')]]),
+            )
+        else:
+            await query.message.edit_text(
+                tr(language, "admin_yandex_check_ok"),
+                reply_markup=keyboard([[(tr(language, 'admin_yandex_check'), 'adm:yandex_check')],
+                                      [(tr(language, 'admin_back'), 'adm:yandex')]]),
+            )
     elif action == "yandex_connect":
         global yandex_auth_task
         if yandex_auth_task and not yandex_auth_task.done():
@@ -1136,9 +1361,18 @@ async def admin_callback(query: CallbackQuery) -> None:
             try:
                 token = await asyncio.to_thread(authenticate_yandex, send_device_code)
                 os.environ["YANDEX_MUSIC_TOKEN"] = token
+                YANDEX_ACCESS_ALERT_FILE.unlink(missing_ok=True)
                 await bot.send_message(OWNER_ID,
                                        tr(language, "admin_yandex_auth_success"))
                 log.info("Yandex Music device authorization completed")
+                try:
+                    await fetch_metadata(YANDEX_ACCESS_PROBES[0])
+                except MediaError as access_error:
+                    if access_error.code == "yandex_access_error":
+                        await notify_yandex_access_problem()
+                except Exception as access_error:
+                    log.warning("Could not verify refreshed Yandex Music access: %s",
+                                type(access_error).__name__)
             except Exception as exc:
                 log.error("Yandex Music device authorization failed: %s", type(exc).__name__)
                 await bot.send_message(OWNER_ID,
@@ -1178,6 +1412,77 @@ async def admin_callback(query: CallbackQuery) -> None:
         buttons.append([(tr(language, "admin_back"), "adm:back")])
         await query.message.edit_text(tr(language, "admin_history_choose")
                                       if rows else tr(language, "admin_history_empty"), reply_markup=keyboard(buttons))
+    elif action == "users":
+        try:
+            offset = max(0, min(10000, int(parts[2])))
+        except (IndexError, ValueError):
+            offset = 0
+        users = storage.admin_users(offset, 11)
+        labels = {"approved": "✅", "pending": "⏳", "denied": "⛔", "known": "•"}
+        lines = [tr(language, "admin_user_list_heading")]
+        for row in users[:10]:
+            name = f"@{row['username']}" if row["username"] else (row["first_name"] or str(row["user_id"]))
+            lines.append(f"{labels.get(row['status'], '•')} {html.escape(name)} · <code>{row['user_id']}</code> · {row['messages']}")
+        if not users:
+            lines.append(tr(language, "admin_user_list_empty"))
+        controls = []
+        if offset:
+            controls.append((tr(language, "admin_newer"), f"adm:users:{max(0, offset - 10)}"))
+        if len(users) > 10:
+            controls.append((tr(language, "admin_older"), f"adm:users:{offset + 10}"))
+        buttons = [controls] if controls else []
+        buttons.append([(tr(language, "admin_user_links"), "adm:user_links")])
+        buttons.append([(tr(language, "admin_back"), "adm:back")])
+        await query.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=keyboard(buttons))
+    elif action == "user_links":
+        storage.set_prompt(OWNER_ID, "admin_user_links", "0", {"requester_id": OWNER_ID})
+        await query.message.answer(tr(language, "admin_user_links_prompt"))
+    elif action == "user_files":
+        try:
+            target_id = int(parts[2])
+            offset = max(0, min(10000, int(parts[3])))
+        except (IndexError, ValueError):
+            await query.answer(tr(language, "admin_invalid_user"), show_alert=True)
+            return
+        body, buttons = admin_user_files_view(target_id, language, offset)
+        await query.message.edit_text(body, parse_mode="HTML", reply_markup=buttons,
+                                      disable_web_page_preview=True)
+    elif action == "user_links_noop":
+        await query.answer()
+    elif action == "user_delete":
+        try:
+            target_id = int(parts[2])
+        except (IndexError, ValueError):
+            await query.answer(tr(language, "admin_invalid_user"), show_alert=True)
+            return
+        await query.message.edit_text(
+            tr(language, "admin_delete_user_confirm", user_id=target_id),
+            reply_markup=keyboard([[(tr(language, "admin_delete_user_yes"), f"adm:user_delete_confirm:{target_id}")],
+                                  [(tr(language, "admin_delete_user_cancel"), f"adm:user_files:{target_id}:0")]]),
+        )
+    elif action == "user_delete_confirm":
+        try:
+            target_id = int(parts[2])
+        except (IndexError, ValueError):
+            await query.answer(tr(language, "admin_invalid_user"), show_alert=True)
+            return
+        paths = storage.delete_user(target_id)
+        if paths is None:
+            await query.answer(tr(language, "admin_delete_user_busy"), show_alert=True)
+            return
+        APPROVED_USER_IDS.discard(target_id)
+        jobs_root = (DATA_DIR / "jobs").resolve()
+        for path in paths:
+            try:
+                if path.resolve().is_relative_to(jobs_root):
+                    shutil.rmtree(path.parent, ignore_errors=True)
+            except OSError:
+                log.warning("Could not remove deleted user's file directory")
+        await query.message.edit_text(
+            tr(language, "admin_delete_user_done", user_id=target_id),
+            reply_markup=keyboard([[(tr(language, "admin_users"), "adm:users:0")],
+                                  [(tr(language, "admin_back"), "adm:back")]]),
+        )
     elif action == "history_user":
         try:
             user_id = int(parts[2])
@@ -1226,8 +1531,12 @@ async def admin_callback(query: CallbackQuery) -> None:
             if navigation:
                 buttons.append(navigation)
             buttons.append([(tr(language, "admin_back"), "adm:back")])
+            disk_total = shutil.disk_usage(DATA_DIR).total
+            media_total = sum(stored_media_bytes().values())
             await query.message.edit_text(
-                tr(language, "admin_files_by_date") if dates else tr(language, "admin_files_empty"), reply_markup=keyboard(buttons))
+                tr(language, "admin_files_by_date", used=storage_size_label(media_total),
+                   total=storage_size_label(disk_total)) if dates else tr(language, "admin_files_empty"),
+                reply_markup=keyboard(buttons))
         else:
             day = parts[2]
             try:
@@ -1246,9 +1555,11 @@ async def admin_callback(query: CallbackQuery) -> None:
             for row in rows[:10]:
                 if not Path(row["file_path"]).is_file() or not PUBLIC_BASE_URL:
                     continue
-                link = html.escape(PUBLIC_BASE_URL + public_path(row), quote=True)
                 title = html.escape(row["title"][:90])
-                lines.append(f"• <a href=\"{link}\">{title}</a> · {size_label(row['file_size'] or 0)}")
+                if row["status"] == "link_only":
+                    link = html.escape(PUBLIC_BASE_URL + public_path(row), quote=True)
+                    title = f'<a href="{link}">{title}</a>'
+                lines.append(f"• {title} · {size_label(row['file_size'] or 0)}")
                 shown += 1
             if not shown:
                 lines.append(tr(language, "admin_files_none_available"))
@@ -1328,9 +1639,6 @@ async def receive_bug_report_media(message: Message) -> None:
         return
     language = storage.settings(message.from_user.id)["language"]
     description = BUG_REPORT_TAG.sub("", caption, count=1).strip(" \n\t:—-")
-    if not description:
-        await message.answer(tr(language, "bug_need_description"))
-        return
     if message.photo:
         attachment = message.photo[-1]
         screenshot_name = "screenshot.jpg"
@@ -1382,6 +1690,9 @@ async def receive_url(message: Message) -> None:
         return
     command_token = raw.split(maxsplit=1)[0].split("@", 1)[0].lower() if raw.startswith("/") else ""
     is_fresh_download = raw.startswith(("http://", "https://")) or command_token in {"/dd", "/download"}
+    if is_fresh_download and maintenance_active():
+        await message.answer(tr(storage.settings(message.from_user.id)["language"], "maintenance_download"))
+        return
     pending = storage.pop_prompt(message.chat.id)
     # A new URL or /dd command begins a new download instead of answering a stale prompt.
     if is_fresh_download:
@@ -1397,11 +1708,27 @@ async def receive_url(message: Message) -> None:
         if text.lower() in {"отмена", "cancel"}:
             await message.answer(tr(language, "clip_cancelled"))
             return
+        if pending["action"] == "admin_user_links":
+            if not is_owner(requester_id):
+                return
+            try:
+                target_id = int(text)
+                if target_id <= 0:
+                    raise ValueError
+            except ValueError:
+                storage.set_prompt(message.chat.id, "admin_user_links", "0", options)
+                await message.answer(tr(language, "admin_invalid_user"))
+                return
+            body, buttons = admin_user_files_view(target_id, language, 0)
+            await message.answer(body, parse_mode="HTML", reply_markup=buttons,
+                                 disable_web_page_preview=True)
+            return
         if pending["action"] == "clip_range":
             try:
                 start, end = parse_clip_range(text)
                 source = storage.get(pending["job_id"])
-                if not source or source["status"] != "awaiting_selection":
+                if (not clip_source_available(source)
+                        or (source["requester_id"] or source["owner_id"]) != requester_id):
                     await message.answer(tr(language, "clip_source_expired"))
                     return
                 source_info = json.loads(source["metadata"])
@@ -1501,7 +1828,25 @@ async def receive_url(message: Message) -> None:
         language = storage.settings(message.from_user.id)["language"]
         info = await fetch_metadata(url, waiting, language)
     except MediaError as exc:
-        await waiting.edit_text(str(exc))
+        markup = None
+        if exc.code == "spotify_unavailable" and exc.suggestion_urls:
+            search_query = parse_qs(urlparse(exc.suggestion_urls[0][1]).query).get("search_query", [""])[0]
+            card_id = storage.add_card(message.chat.id, url, search_query,
+                                       {"kind": "spotify_search", "query": search_query},
+                                       requester_id=message.from_user.id)
+            storage.update(card_id, status_message_id=waiting.message_id)
+            markup = keyboard([
+                [("🔎 Найти на YouTube", f"spsearch:{card_id}:youtube")],
+                [("🔎 Найти в Яндекс Музыке", f"spsearch:{card_id}:yandex")],
+            ])
+        if exc.suggestion_url and exc.code in {None, "yandex_access_error"} and urlparse(url).hostname in {
+                "music.yandex.ru", "music.yandex.com", "www.music.yandex.ru", "www.music.yandex.com"}:
+            markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text=tr(language, "yandex_search_youtube"), url=exc.suggestion_url)
+            ]])
+        await waiting.edit_text(str(exc), reply_markup=markup)
+        if exc.code == "yandex_access_error":
+            await notify_yandex_access_problem()
         if exc.code == "yandex_not_configured" and OWNER_ID:
             requester = message.from_user
             requester_name = " ".join(part for part in (requester.first_name, requester.last_name) if part)
@@ -1526,6 +1871,14 @@ async def receive_url(message: Message) -> None:
         log.warning("Metadata failed for %s: %s: %s", _safe_log_url(url),
                     type(exc).__name__, _safe_log_detail(str(exc)))
         await waiting.edit_text("Не удалось получить данные. Проверьте ссылку и доступность ролика.")
+        return
+    if info.get("kind") == "yandex_playlist":
+        card_id = storage.add_card(message.chat.id, url, info["title"], info,
+                                   requester_id=message.from_user.id)
+        body, markup = playlist_screen(card_id, info)
+        card = await message.answer(body, parse_mode="HTML", reply_markup=markup)
+        storage.update(card_id, status_message_id=card.message_id)
+        await waiting.delete()
         return
     if message.chat.type in ("group", "supergroup"):
         settings = storage.settings(message.from_user.id)
@@ -1582,6 +1935,175 @@ async def receive_url(message: Message) -> None:
     await waiting.delete()
 
 
+@router.callback_query(F.data.startswith("pl:"))
+async def playlist_callback(query: CallbackQuery) -> None:
+    parts = (query.data or "").split(":")
+    if len(parts) != 4:
+        await query.answer("Неверная кнопка", show_alert=True)
+        return
+    _, card_id, action, value = parts
+    if action in {"stop", "resume"}:
+        batch = storage.playlist_batch(value)
+        if not batch or not query.message or query.message.chat.id != batch["owner_id"] or query.from_user.id != batch["requester_id"]:
+            await query.answer("Задача не найдена", show_alert=True)
+            return
+        if action == "stop" and batch["status"] == "active":
+            if batch["last_job_id"]:
+                cancelled_jobs.add(batch["last_job_id"])
+                job = storage.get(batch["last_job_id"])
+                if job and job["status"] == "queued":
+                    storage.update(job["id"], status="cancelled")
+                    cancelled_jobs.discard(job["id"])
+                storage.advance_playlist_batch(value)
+            storage.close_playlist_batch(value, "cancelled")
+        elif action == "resume" and batch["status"] == "paused":
+            storage.resume_playlist_batch(value)
+        else:
+            await query.answer("Состояние уже изменилось", show_alert=True)
+            return
+        batch = storage.playlist_batch(value)
+        await query.message.edit_text(playlist_batch_text(batch), parse_mode="HTML",
+                                      reply_markup=playlist_batch_buttons(batch))
+        await query.answer()
+        return
+    row = storage.get(card_id)
+    if not callback_allowed(query, row) or row["status"] != "awaiting_selection":
+        await query.answer("Плейлист больше недоступен", show_alert=True)
+        return
+    info = json.loads(row["metadata"])
+    if info.get("kind") != "yandex_playlist":
+        await query.answer("Плейлист больше недоступен", show_alert=True)
+        return
+    if action == "page":
+        try:
+            page = int(value)
+        except ValueError:
+            await query.answer("Неверная страница", show_alert=True)
+            return
+        body, markup = playlist_screen(card_id, info, page)
+        await query.message.edit_text(body, parse_mode="HTML", reply_markup=markup)
+        await query.answer()
+    elif action == "track":
+        try:
+            index = int(value)
+            track = info["tracks"][index]
+            if index < 0:
+                raise IndexError
+        except (ValueError, IndexError):
+            await query.answer("Трек не найден", show_alert=True)
+            return
+        await query.answer("Получаю данные трека…")
+        url = f"https://music.yandex.ru/track/{track['id']}"
+        try:
+            track_info = await fetch_metadata(url, language=storage.settings(query.from_user.id)["language"])
+        except MediaError as exc:
+            await query.message.answer(str(exc))
+            return
+        track_card_id = storage.add_card(row["owner_id"], url, track_info["title"], track_info,
+                                         requester_id=query.from_user.id)
+        language = storage.settings(query.from_user.id)["language"]
+        try:
+            if track_info.get("thumbnail"):
+                card = await query.message.answer_photo(
+                    track_info["thumbnail"], caption=card_text(track_info), parse_mode="HTML",
+                    reply_markup=card_buttons(track_card_id, track_info, language), request_timeout=15)
+                storage.update(track_card_id, status_message_id=card.message_id, status_is_photo=1)
+                return
+        except Exception as exc:
+            log.warning("Could not send playlist track cover: %s", type(exc).__name__)
+        card = await query.message.answer(card_text(track_info), parse_mode="HTML",
+                                          reply_markup=card_buttons(track_card_id, track_info, language))
+        storage.update(track_card_id, status_message_id=card.message_id)
+    elif action == "all" and value in {"m4a", "mp3"}:
+        batch_id = storage.start_playlist_batch(row, "audio:" + value)
+        if not batch_id:
+            await query.answer("Скачивание всего плейлиста уже запущено", show_alert=True)
+            return
+        batch = storage.playlist_batch(batch_id)
+        status = await query.message.answer(playlist_batch_text(batch), parse_mode="HTML",
+                                            reply_markup=playlist_batch_buttons(batch))
+        storage.set_playlist_batch_message(batch_id, status.message_id)
+        await query.answer("Плейлист добавлен в очередь")
+    else:
+        await query.answer("Неверная кнопка", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("spsearch:"))
+async def spotify_search(query: CallbackQuery) -> None:
+    try:
+        _, card_id, source = (query.data or "").split(":", 2)
+        row = storage.get(card_id)
+        if (source not in {"youtube", "yandex"} or not callback_allowed(query, row)
+                or row["status"] != "awaiting_selection"):
+            raise ValueError
+        info = json.loads(row["metadata"])
+        if info.get("kind") != "spotify_search":
+            raise ValueError
+    except (ValueError, TypeError):
+        await query.answer("Поиск больше недоступен.", show_alert=True)
+        return
+    await query.answer("Ищу записи…")
+    try:
+        results = await asyncio.wait_for(
+            asyncio.to_thread(search_candidates, info["query"], source), timeout=45)
+    except Exception as exc:
+        log.warning("Spotify fallback search failed for %s: %s", source, type(exc).__name__)
+        await query.message.answer("Не удалось выполнить поиск. Попробуйте позже или выберите другой сервис.")
+        return
+    if not results:
+        await query.message.answer("Совпадений не найдено. Попробуйте другой сервис.")
+        return
+    info.update(results=results, source=source)
+    storage.update(card_id, metadata=json.dumps(info, ensure_ascii=False))
+    label = "YouTube" if source == "youtube" else "Яндекс Музыке"
+    lines = [f"Найдено на {label}. Выберите запись:"]
+    buttons = []
+    for index, item in enumerate(results):
+        lines.append(f"{index + 1}. {html.escape(item['title'])}")
+        buttons.append([(f"{index + 1}. {item['title'][:45]}", f"sppick:{card_id}:{index}")])
+    await query.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=keyboard(buttons))
+
+
+@router.callback_query(F.data.startswith("sppick:"))
+async def spotify_pick(query: CallbackQuery) -> None:
+    try:
+        _, card_id, index_text = (query.data or "").split(":", 2)
+        row = storage.get(card_id)
+        if not callback_allowed(query, row) or row["status"] != "awaiting_selection":
+            raise ValueError
+        info = json.loads(row["metadata"])
+        if info.get("kind") != "spotify_search":
+            raise ValueError
+        index = int(index_text)
+        item = info["results"][index]
+        if index < 0:
+            raise ValueError
+    except (ValueError, TypeError, IndexError, KeyError):
+        await query.answer("Вариант больше недоступен.", show_alert=True)
+        return
+    await query.answer("Получаю варианты скачивания…")
+    language = storage.settings(query.from_user.id)["language"]
+    try:
+        track_info = await fetch_metadata(item["url"], language=language)
+    except MediaError as exc:
+        await query.message.answer(str(exc))
+        return
+    track_id = storage.add_card(row["owner_id"], item["url"], track_info["title"], track_info,
+                                requester_id=query.from_user.id)
+    try:
+        if track_info.get("thumbnail"):
+            card = await query.message.answer_photo(
+                track_info["thumbnail"], caption=card_text(track_info), parse_mode="HTML",
+                reply_markup=card_buttons(track_id, track_info, language), request_timeout=15)
+            storage.update(track_id, status_message_id=card.message_id, status_is_photo=1)
+            return
+    except Exception as exc:
+        log.warning("Spotify fallback cover failed: %s", type(exc).__name__)
+    card = await query.message.answer(card_text(track_info), parse_mode="HTML",
+                                      reply_markup=card_buttons(track_id, track_info, language))
+    storage.update(track_id, status_message_id=card.message_id)
+
+
 @router.callback_query(F.data.startswith("sel:"))
 async def select_format(query: CallbackQuery) -> None:
     if disk_critical():
@@ -1595,10 +2117,34 @@ async def select_format(query: CallbackQuery) -> None:
         info = json.loads(row["metadata"])
         if query.message.photo:
             info["card_photo_file_id"] = query.message.photo[-1].file_id
-        if choice.startswith("v") and int(choice[1:]) in offered_heights(info):
-            selection = f"video:{int(choice[1:])}" + (":portrait" if is_portrait(info) else "")
-        elif choice == "vbest":
+        if (choice.startswith("v") and choice != "vbest"
+                and int(choice[1:]) not in offered_heights(info)):
+            language = storage.settings(query.from_user.id)["language"]
+            await query.answer(tr(language, "refreshing_formats"))
+            try:
+                refreshed = await fetch_metadata(row["url"], language=language)
+            except MediaError as exc:
+                await query.message.answer(str(exc))
+                return
+            if info.get("card_photo_file_id"):
+                refreshed["card_photo_file_id"] = info["card_photo_file_id"]
+            if query.message.photo:
+                await query.message.edit_caption(
+                    caption=card_text(refreshed), parse_mode="HTML",
+                    reply_markup=card_buttons(job_id, refreshed, language),
+                )
+            else:
+                await query.message.edit_text(
+                    text=card_text(refreshed), parse_mode="HTML",
+                    reply_markup=card_buttons(job_id, refreshed, language),
+                )
+            storage.update(job_id, metadata=json.dumps(refreshed, ensure_ascii=False))
+            await query.message.answer(tr(language, "formats_refreshed"))
+            return
+        if choice == "vbest":
             selection = "video:best"
+        elif choice.startswith("v") and int(choice[1:]) in offered_heights(info):
+            selection = f"video:{int(choice[1:])}" + (":portrait" if is_portrait(info) else "")
         elif choice in ("am4a", "amp3"):
             selection = "audio:" + choice[1:]
         else:
@@ -1641,6 +2187,22 @@ async def choose_clip_format(query: CallbackQuery) -> None:
                                reply_markup=clip_format_buttons(job_id, info, language))
 
 
+@router.callback_query(F.data.startswith("videoedit:"))
+async def video_edit_button(query: CallbackQuery) -> None:
+    job_id = (query.data or "").split(":", 1)[1]
+    row = storage.get(job_id)
+    if (not callback_allowed(query, row) or not clip_source_available(row)
+            or row["status"] == "awaiting_selection"
+            or (row["requester_id"] or row["owner_id"]) != query.from_user.id):
+        await query.answer("Исходное видео больше недоступно.", show_alert=True)
+        return
+    info = json.loads(row["metadata"])
+    language = storage.settings(query.from_user.id)["language"]
+    await query.message.answer(tr(language, "clip_choose_format"),
+                               reply_markup=clip_format_buttons(job_id, info, language))
+    await query.answer()
+
+
 @router.callback_query(F.data.startswith("clipcancel:"))
 async def cancel_clip_prompt(query: CallbackQuery) -> None:
     job_id = (query.data or "").split(":", 1)[1]
@@ -1658,8 +2220,8 @@ async def request_clip_range(query: CallbackQuery) -> None:
     try:
         _, job_id, choice = (query.data or "").split(":", 2)
         row = storage.get(job_id)
-        if (not callback_allowed(query, row) or row["status"] != "awaiting_selection"
-                or row["requester_id"] != query.from_user.id):
+        if (not callback_allowed(query, row) or not clip_source_available(row)
+                or (row["requester_id"] or row["owner_id"]) != query.from_user.id):
             raise ValueError
         info = json.loads(row["metadata"])
         if choice.startswith("v") and choice != "vbest" and int(choice[1:]) in offered_heights(info):
@@ -1929,13 +2491,15 @@ async def process_job(job_id: str) -> None:
         path = await run_download_worker(row, job_dir, job_id)
     is_audio = row["selection"].startswith("audio:")
     if is_audio:
+        info = json.loads(row["metadata"])
         target = path.with_name(audio_filename(
-            audio_output_title(row, json.loads(row["metadata"])), path.suffix))
+            audio_output_title(row, info), path.suffix))
         if target != path:
             if target.exists():
                 raise MediaError("Не удалось безопасно назвать готовый аудиофайл.")
             path.rename(target)
             path = target
+        await asyncio.to_thread(write_audio_tags, path, info, row["title"])
     if job_id in cancelled_jobs:
         raise MediaError("Загрузка отменена.")
     now = int(time.time())
@@ -1950,13 +2514,15 @@ async def process_job(job_id: str) -> None:
         storage.update(job_id, status="link_only")
         await change_status(job_id, status + "\nФайл превышает предел отправки через Telegram.", force=True, link_url=url)
         return
-    await change_status(job_id, status, force=True, link_url=url)
-    caption, description_rest = result_caption(
-        row, url, path.stat().st_size,
-        include_server_link=is_owner(row["requester_id"] or row["owner_id"]))
+    await change_status(job_id, status, force=True)
+    caption, description_rest = result_caption(row, path.stat().st_size)
     media = ProgressInputFile(path, job_id)
     if is_audio:
+        audio_info = json.loads(row["metadata"])
+        tag_values = audio_tag_values(audio_info, row["title"])
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
+                                       performer=tag_values["artist"][:64] or None,
+                                       title=tag_values["title"][:64],
                                        reply_markup=result_buttons(job_id, True), request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
     else:
@@ -2010,7 +2576,7 @@ async def process_job(job_id: str) -> None:
         log.warning("Could not remove group download request for %s: %s", job_id, type(exc).__name__)
     if description_rest:
         try:
-            await send_description_continuation(row["owner_id"], description_rest, message.message_id)
+            await send_description_continuation(row["owner_id"], description_rest, message.message_id, row["url"])
         except Exception as exc:
             log.warning("Could not send description for %s: %s", job_id, type(exc).__name__)
     status_message_id = storage.get(job_id)["status_message_id"]
@@ -2053,8 +2619,7 @@ async def status_heartbeat(job_id: str) -> None:
                       else tr(language, "upload_preparing"))
             text = (f"{row['title']}\n\n{tr(language, 'upload_to_telegram')}\n{progress_bar(amount, total)}\n"
                     f"{detail}\n{tr(language, 'elapsed', time=f'{elapsed // 60}:{elapsed % 60:02d}')}")
-        link_url = PUBLIC_BASE_URL + public_path(row) if PUBLIC_BASE_URL and row["token"] else ""
-        await change_status(job_id, text, link_url=link_url)
+        await change_status(job_id, text)
 
 
 async def worker() -> None:
@@ -2076,10 +2641,23 @@ async def worker() -> None:
             cancelled = row["id"] in cancelled_jobs
             if not cancelled:
                 log.exception("Download job %s failed (selection %s)", row["id"], row["selection"])
-            storage.update(row["id"], status="cancelled" if cancelled else "failed", error=str(exc)[:400])
-            text = unavailable_text(row["owner_id"]) if disk_critical() else (
-                "Загрузка отменена." if cancelled else f"Ошибка: {str(exc)[:350]}")
-            await change_status(row["id"], text, force=True)
+            current = storage.get(row["id"])
+            can_link = (not cancelled and current["status"] == "uploading" and PUBLIC_BASE_URL
+                        and current["file_path"] and current["token"]
+                        and Path(current["file_path"]).is_file())
+            storage.update(row["id"], status="link_only" if can_link else "cancelled" if cancelled else "failed",
+                           error=str(exc)[:400])
+            if can_link:
+                if is_owner(current["requester_id"] or current["owner_id"]):
+                    await change_status(row["id"], "Не удалось отправить файл в Telegram. Скачайте его по ссылке.",
+                                        force=True, link_url=PUBLIC_BASE_URL + public_path(storage.get(row["id"])))
+                else:
+                    await change_status(row["id"], "Не удалось отправить файл в Telegram. Сообщите владельцу бота.",
+                                        force=True)
+            else:
+                text = unavailable_text(row["owner_id"]) if disk_critical() else (
+                    "Загрузка отменена." if cancelled else f"Ошибка: {str(exc)[:350]}")
+                await change_status(row["id"], text, force=True)
             if not storage.get(row["id"])["file_path"]:
                 shutil.rmtree(DATA_DIR / "jobs" / row["id"], ignore_errors=True)
         finally:
@@ -2089,6 +2667,68 @@ async def worker() -> None:
             last_progress.pop(row["id"], None)
             cancelled_jobs.discard(row["id"])
             current_job = None
+
+
+async def update_playlist_batch_message(batch) -> None:
+    if not batch["status_message_id"]:
+        return
+    try:
+        await bot.edit_message_text(playlist_batch_text(batch), chat_id=batch["owner_id"],
+                                    message_id=batch["status_message_id"], parse_mode="HTML",
+                                    reply_markup=playlist_batch_buttons(batch))
+    except Exception as exc:
+        if "message is not modified" not in str(exc).lower():
+            log.warning("Could not update playlist progress: %s", type(exc).__name__)
+
+
+async def playlist_scheduler() -> None:
+    while True:
+        for original in storage.active_playlist_batches():
+            try:
+                batch = original
+                if batch["last_job_id"]:
+                    job = storage.get(batch["last_job_id"])
+                    if job and job["status"] in {"queued", "downloading", "processing", "uploading"}:
+                        continue
+                    storage.advance_playlist_batch(batch["id"], sent=bool(job and job["status"] in {"sent", "link_only"}))
+                    batch = storage.playlist_batch(batch["id"])
+                    if batch["failure_streak"] >= 3:
+                        storage.close_playlist_batch(batch["id"], "paused")
+                        batch = storage.playlist_batch(batch["id"])
+                    await update_playlist_batch_message(batch)
+                    if batch["status"] == "paused":
+                        continue
+                tracks = json.loads(batch["tracks"])
+                index = batch["next_index"]
+                if index >= len(tracks):
+                    storage.close_playlist_batch(batch["id"], "complete")
+                    await update_playlist_batch_message(storage.playlist_batch(batch["id"]))
+                    continue
+                if disk_critical() or storage.queued_count() >= MAX_QUEUE_LENGTH:
+                    continue
+                track = tracks[index]
+                url = f"https://music.yandex.ru/track/{track['id']}"
+                try:
+                    info = await fetch_metadata(url, language=storage.settings(batch["requester_id"])["language"])
+                except MediaError as exc:
+                    if exc.code in {"yandex_access_error", "yandex_not_configured"}:
+                        storage.close_playlist_batch(batch["id"], "paused")
+                        await update_playlist_batch_message(storage.playlist_batch(batch["id"]))
+                        await notify_yandex_access_problem()
+                    elif "Очередь проверки ссылок заполнена" not in str(exc):
+                        log.warning("Playlist track metadata failed: %s", _safe_log_detail(str(exc)))
+                        storage.advance_playlist_batch(batch["id"], skipped=True)
+                        batch = storage.playlist_batch(batch["id"])
+                        if batch["failure_streak"] >= 3:
+                            storage.close_playlist_batch(batch["id"], "paused")
+                            batch = storage.playlist_batch(batch["id"])
+                        await update_playlist_batch_message(batch)
+                    continue
+                storage.add_playlist_job(batch, url, info)
+                queue_event.set()
+            except Exception as exc:
+                log.exception("Playlist scheduler failed for batch %s: %s", original["id"], type(exc).__name__)
+        await asyncio.sleep(5)
 
 
 async def cleaner() -> None:
@@ -2184,6 +2824,48 @@ async def error_log_cleaner() -> None:
         await asyncio.sleep(3600)
 
 
+async def notify_yandex_access_problem() -> None:
+    if not OWNER_ID:
+        return
+    now = time.time()
+    try:
+        last_alert = float(YANDEX_ACCESS_ALERT_FILE.read_text().strip())
+    except (OSError, ValueError):
+        last_alert = 0.0
+    if last_alert and now - last_alert < YANDEX_ACCESS_ALERT_INTERVAL:
+        return
+    try:
+        YANDEX_ACCESS_ALERT_FILE.write_text(str(now))
+        os.chmod(YANDEX_ACCESS_ALERT_FILE, 0o600)
+        language = storage.settings(OWNER_ID)["language"]
+        await bot.send_message(OWNER_ID, tr(language, "yandex_access_alert"))
+    except Exception as exc:
+        YANDEX_ACCESS_ALERT_FILE.unlink(missing_ok=True)
+        log.warning("Could not notify owner about Yandex Music access: %s", type(exc).__name__)
+
+
+async def yandex_access_monitor() -> None:
+    await asyncio.sleep(60)
+    while True:
+        if OWNER_ID and os.environ.get("YANDEX_MUSIC_TOKEN", "").strip():
+            refusals = 0
+            for url in YANDEX_ACCESS_PROBES:
+                try:
+                    await fetch_metadata(url)
+                except MediaError as exc:
+                    if exc.code != "yandex_access_error":
+                        break
+                    refusals += 1
+                except Exception as exc:
+                    log.warning("Yandex Music access monitor failed: %s", type(exc).__name__)
+                    break
+                else:
+                    break
+            if refusals == len(YANDEX_ACCESS_PROBES):
+                await notify_yandex_access_problem()
+        await asyncio.sleep(YANDEX_ACCESS_CHECK_INTERVAL)
+
+
 async def main() -> None:
     global bot, storage, BOT_USERNAME
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -2229,11 +2911,13 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
     required_tasks = [asyncio.create_task(worker(), name="download worker"),
+                      asyncio.create_task(playlist_scheduler(), name="playlist scheduler"),
                       asyncio.create_task(cleaner(), name="file cleaner"),
                       asyncio.create_task(disk_guard(), name="disk guard")]
     optional_tasks = [asyncio.create_task(replace_old_links(), name="link refresh"),
                       asyncio.create_task(configure_commands(), name="bot commands"),
-                      asyncio.create_task(error_log_cleaner(), name="error log cleaner")]
+                      asyncio.create_task(error_log_cleaner(), name="error log cleaner"),
+                      asyncio.create_task(yandex_access_monitor(), name="Yandex Music access monitor")]
     polling_task = asyncio.create_task(
         dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()),
         name="Telegram polling",

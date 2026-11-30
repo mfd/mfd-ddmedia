@@ -9,12 +9,19 @@
   "access_approve": "✅ Approve",
   "access_deny": "⛔ Deny",
   "access_already_handled": "This request has already been handled.",
-  "access_approved_admin": "Access approved for ID {user_id}.",
-  "access_denied_admin": "Access denied for ID {user_id}.",
+  "access_approved_admin": "Access approved for {name} (ID {user_id}).",
+  "access_denied_admin": "Access denied for {name} (ID {user_id}).",
   "access_granted_user": "The owner approved access. Send /start to begin.",
   "access_denied_user": "The owner declined your access request.",
-  "welcome": "ID: <code>{user_id}</code> · Personal access\n\n<b>MFD.ddmedia</b> downloads public video and audio by link.\n\n<b>What the bot can do</b>\nDownload individual videos and audio from YouTube, Instagram, TikTok, VK, X, Facebook, SoundCloud, Mixcloud, Yandex Music and other supported sites. Show available quality and approximate size, extract audio as M4A or MP3, and provide a temporary file link for two hours. In groups, use /dd followed by a link.\n\n<b>How to use</b>\nSend a media link, choose a format and wait for the file.",
+  "welcome": "ID: <code>{user_id}</code> · Personal access\n\n<b>MFD.ddmedia</b> downloads video and audio from links.\n\n<b>What the bot can do</b>\nDownload individual public videos and audio from:\n‣ YouTube, VK Video, Vimeo\n‣ Instagram, TikTok, X.com (Twitter), Facebook\n‣ SoundCloud, Mixcloud, Yandex Music\nand other supported sites — 11 services in total.\nShow available quality and approximate size, extract audio as M4A or MP3, and provide a temporary file link for two hours. In groups, add the bot and send <code>/dd</code> followed by a link.\n\n<b>How to use</b>\nSend a media link, choose a format and wait for the file.",
   "yandex_metadata_error": "Could not get Yandex Music data. The source or current downloader version returned an error; details are in the server log. Please try again later.",
+  "yandex_access_error": "Yandex Music rejected the request. You may need to reconnect the account; details were recorded in the server log.",
+  "yandex_access_alert": "⚠️ Yandex Music is rejecting the bot's track requests. Open /admin → Yandex Music → Connect / refresh account. If reconnecting does not help, check track availability and the server region. Repeat alerts are limited to once per day.",
+  "yandex_search_youtube": "🔎 Search this song on YouTube",
+  "spotify_search_youtube": "🔎 Search on YouTube",
+  "spotify_search_yandex": "🔎 Search on Yandex Music",
+  "refreshing_formats": "The format list changed. Loading the latest options…",
+  "formats_refreshed": "The format list was updated. Please choose an option again.",
   "yandex_unavailable": "Yandex Music is temporarily unavailable. Please try again later.",
   "spotify_unavailable": "Spotify links are recognized, but direct downloads of most tracks and podcasts are unavailable due to source restrictions. Send a public file link or a post from a supported service instead.",
   "settings": "<b>Settings</b>\n\nAuto download: send a small file immediately when only one suitable video format exists.\n\nApple compatibility: convert incompatible video to H.264/AAC MP4.\n\nCaption: hide the title, metadata or description. An expandable description can be used when the description fits in a Telegram caption.\n\nThe RichMessage and gallery slideshow modes from the example are not available in this bot.\n\nOn = enabled · Off = disabled",
@@ -44,8 +51,8 @@
   "clip_button": "Download a timed clip",
   "clip_choose_format": "Choose video quality for the clip:",
   "clip_cancel_button": "Cancel",
-  "clip_enter_range": "Send the start and end time in this format: 00:30–01:45. Maximum length: {max_minutes} minutes.",
-  "clip_bad_range": "I could not read that time range. Try 00:30–01:45. The end must be after the start and the clip cannot exceed 10 minutes.",
+  "clip_enter_range": "Send the start and end time: 00:30–01:45 or 1:03:03–1:05:03. Maximum length: {max_minutes} minutes.",
+  "clip_bad_range": "I could not read that range. Try 00:30–01:45 or 1:03:03–1:05:03. The end must be after the start and the clip cannot exceed 10 minutes.",
   "clip_exceeds_duration": "The clip end is past the video duration ({duration} sec). Send another range or type “Cancel”.",
   "clip_source_expired": "This video card is no longer available. Send the link again.",
   "clip_cancelled": "Clip creation cancelled.",
@@ -67,10 +74,14 @@
   ,"admin_ram_unavailable": "RAM information is unavailable"
   ,"admin_stats": "📊 Statistics"
   ,"admin_history": "🕘 History"
+  ,"admin_user_list": "👥 Users"
+  ,"admin_user_list_heading": "Users: ✅ access · ⏳ pending · ⛔ denied · • known. The last number is the message count."
+  ,"admin_user_list_empty": "No users yet."
+  ,"maintenance_download": "The bot is under maintenance. Please try downloading later."
   ,"admin_files": "📁 Downloaded files"
   ,"admin_bug_reports": "🐛 Bug Reports"
-  ,"bug_need_image": "Send a screenshot as a photo or PNG/JPG file. Include #bugreport and a description in its caption."
-  ,"bug_need_description": "Add a description to the screenshot caption along with #bugreport."
+  ,"bug_need_image": "Send a screenshot as a photo or PNG/JPG file with #bugreport in its caption. A description is optional."
+  ,"bug_no_description": "No description"
   ,"bug_image_too_large": "The screenshot exceeds 20 MB. Send a smaller file."
   ,"bug_save_failed": "Could not save the ticket and screenshot. Please send the message again."
   ,"bug_saved": "🐛 Ticket {ticket} saved. Status: open."
@@ -79,7 +90,7 @@
   ,"bug_status_closed": "Closed"
   ,"bug_filter_active": "Active"
   ,"bug_filter_closed": "Closed"
-  ,"bug_list_heading": "🐛 Bug Reports\nOpen: {open} · In progress: {in_progress} · Closed: {closed}\n\nTo create a ticket, send a screenshot with a description and #bugreport in the caption. Choose a ticket to view it."
+  ,"bug_list_heading": "🐛 Bug Reports\nOpen: {open} · In progress: {in_progress} · Closed: {closed}\n\nTo create a ticket, send a screenshot with #bugreport in the caption. A description is optional. Choose a ticket to view it."
   ,"bug_list_empty": "There are no tickets in this section."
   ,"bug_detail_heading": "🐛 {ticket} · {status}\nCreated: {created}"
   ,"bug_show_screenshot": "🖼 Show screenshot"
@@ -101,6 +112,9 @@
   ,"admin_yandex_heading": "🎵 Yandex Music setup"
   ,"admin_yandex_instructions": "Press the button below. I will send you a sign-in link and a one-time code in a private message. Open the link and sign in to an account with Yandex Plus. The bot will not display the token."
   ,"admin_yandex_connect": "Connect / update account"
+  ,"admin_yandex_check": "Check token status"
+  ,"admin_yandex_check_ok": "✅ Token works: the test track was retrieved successfully."
+  ,"admin_yandex_check_failed": "❌ Could not retrieve the test track: {detail}"
   ,"admin_back": "← Back"
   ,"admin_yandex_already_running": "Authorization is already running. Check your private messages."
   ,"admin_yandex_starting": "Starting Yandex Music authorization. I will send the link and code in a separate message."
@@ -123,7 +137,7 @@
   ,"admin_no_messages": "No messages."
   ,"admin_users": "← Users"
   ,"admin_invalid_user": "Invalid user"
-  ,"admin_files_by_date": "📁 Downloaded files by date (UTC). Files and links are kept for 2 hours."
+  ,"admin_files_by_date": "📁 Downloaded files ({used}/{total}) · by date (UTC). Files and links are kept for 2 hours."
   ,"admin_files_empty": "No files are currently stored."
   ,"admin_files_date_heading": "📁 Files for {day} (UTC):"
   ,"admin_files_none_available": "No files are available."
@@ -145,4 +159,17 @@
   ,"processing_audio": "Processing audio…"
   ,"upload_preparing": "Preparing file"
   ,"upload_to_telegram": "Uploading to Telegram"
+  ,"instagram_metadata_attempt": "Getting Instagram data… Attempt {attempt} of {total}."
+  ,"instagram_metadata_retry": "Instagram did not return data. Attempt {attempt} of {total} in {seconds} seconds…"
+  ,"admin_user_links": "🔗 Links"
+  ,"admin_user_links_prompt": "Enter the user's Telegram ID to show active links to their downloaded files."
+  ,"admin_user_links_heading": "🔗 Active links for user {user_id}"
+  ,"admin_user_files_heading": "My Files for user {user_id}"
+  ,"admin_delete_user": "🗑 Delete user"
+  ,"admin_delete_user_confirm": "Delete user {user_id}? Their access, message history, settings, and downloaded files will be removed."
+  ,"admin_delete_user_yes": "Yes, delete"
+  ,"admin_delete_user_cancel": "Cancel"
+  ,"admin_delete_user_busy": "This user has an active download. Wait for it to finish, then try again."
+  ,"admin_delete_user_done": "User {user_id} was deleted and access revoked."
+  ,"admin_user_links_empty": "This user has no active file links. Links expire after 2 hours."
 }

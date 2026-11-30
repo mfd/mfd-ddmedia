@@ -9,17 +9,22 @@ _HEADING = re.compile(r"^===\s+(.+?)\s+===$")
 
 
 def latest_entry(contents: str) -> tuple[str, str] | None:
+    entries = []
     version = None
-    lines = []
+    lines: list[str] = []
     for line in contents.splitlines():
         match = _HEADING.fullmatch(line.strip())
         if match:
             if version is not None:
-                break
+                entries.append((version, "\n".join(lines).strip()))
             version = match.group(1)
+            lines = []
             continue
         if version is not None:
             lines.append(line)
     if version is None:
         return None
-    return version, "\n".join(lines).strip()
+    entries.append((version, "\n".join(lines).strip()))
+    return max(entries, key=lambda entry: tuple(
+        int(part) if part.isdigit() else part for part in re.split(r"[._-]", entry[0])
+    ))

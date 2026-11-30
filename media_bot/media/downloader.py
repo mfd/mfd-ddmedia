@@ -17,6 +17,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.utils import DownloadError, download_range_func
 
 from .kinescope import public_source
@@ -24,10 +25,14 @@ from . import yandex_music
 
 
 class MediaError(Exception):
-    def __init__(self, message: str, diagnostic: str = "", code: str | None = None) -> None:
+    def __init__(self, message: str, diagnostic: str = "", code: str | None = None,
+                 suggestion_url: str | None = None,
+                 suggestion_urls: list[tuple[str, str]] | None = None) -> None:
         super().__init__(message)
         self.diagnostic = diagnostic
         self.code = code
+        self.suggestion_url = suggestion_url
+        self.suggestion_urls = suggestion_urls or []
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -97,6 +102,25 @@ def _source_for_extraction(url: str) -> tuple[str, dict[str, str]]:
         raise MediaError("Не удалось получить доступный видеопоток Kinescope.") from exc
 
 
+def _best_thumbnail(info: dict[str, Any], fallback: str = "") -> str:
+    """Choose the largest declared preview, then fall back to the extractor/OG image."""
+    candidates = []
+    for thumb in info.get("thumbnails") or []:
+        if not isinstance(thumb, dict):
+            continue
+        url = str(thumb.get("url") or "")
+        if urlparse(url).scheme not in ("http", "https"):
+            continue
+        width, height = thumb.get("width"), thumb.get("height")
+        area = (int(width) * int(height)
+                if isinstance(width, (int, float)) and isinstance(height, (int, float))
+                else 0)
+        candidates.append((area, url))
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1][:2048]
+    return str(info.get("thumbnail") or fallback or "")[:2048]
+
+
 def extract_metadata(url: str) -> dict[str, Any]:
     host = urlparse(url).hostname
     try:
@@ -118,10 +142,29 @@ def extract_metadata(url: str) -> dict[str, Any]:
             "socket_timeout": 15, "retries": 1, "extractor_retries": 1}
     if source_url != url:
         opts["http_headers"] = {"Referer": url}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        try:
+    is_instagram_url = (urlparse(url).hostname or "").lower() in {"instagram.com", "www.instagram.com"}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(source_url, download=False)
-        except DownloadError as exc:
+    except DownloadError as first_error:
+        if is_instagram_url:
+            try:
+                with yt_dlp.YoutubeDL({**opts, "impersonate": ImpersonateTarget("chrome")}) as ydl:
+                    info = ydl.extract_info(source_url, download=False)
+            except DownloadError as retry_error:
+                diagnostic = f"first: {first_error}; browser retry: {retry_error}"
+                if "you need to log in" in diagnostic.lower():
+                    raise MediaError(
+                        "Для этой истории Instagram нужен вход в аккаунт. Бот пока не поддерживает авторизацию Instagram.",
+                        diagnostic=diagnostic,
+                    ) from retry_error
+                raise MediaError(
+                    "Instagram не отдал данные ролика. Попробуйте позже.",
+                    diagnostic=diagnostic,
+                    code="instagram_retryable",
+                ) from retry_error
+        else:
+            exc = first_error
             message = str(exc).lower()
             if (urlparse(url).hostname or "").lower() in {"music.yandex.ru", "music.yandex.com"}:
                 raise MediaError(
@@ -167,9 +210,12 @@ def extract_metadata(url: str) -> dict[str, Any]:
         "id": urlparse(url).path.rstrip("/").split("/")[-1] if source_url != url else str(info["id"]),
         "url": url, "title": title,
         "channel": channel,
+        "artist": str(info.get("artist") or "")[:200],
+        "track": str(info.get("track") or "")[:300],
+        "album": str(info.get("album") or "")[:200],
         "channel_url": str(info.get("channel_url") or info.get("uploader_url") or "")[:2048],
         "webpage_url": url if source_url != url else str(info.get("webpage_url") or url)[:2048],
-        "duration": duration, "thumbnail": str(page_meta.get("og:image") or info.get("thumbnail") or "")[:2048],
+        "duration": duration, "thumbnail": _best_thumbnail(info, str(page_meta.get("og:image") or "")),
         "upload_date": info.get("upload_date"), "view_count": info.get("view_count"),
         "like_count": info.get("like_count"), "comment_count": info.get("comment_count"),
         "channel_follower_count": info.get("channel_follower_count"),
@@ -263,9 +309,12 @@ def format_selector(selection: str) -> str:
                 f"bestvideo[{dimension}<={height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[{dimension}<={height}]+bestaudio/best[{dimension}<={height}]")
     if selection == "audio:m4a":
-        return "bestaudio[ext=m4a]/bestaudio"
+        # Some extractors (including Facebook for some posts) expose only a
+        # muxed video format. Fall back to that format so FFmpeg can extract
+        # its audio track below.
+        return "bestaudio[ext=m4a]/bestaudio/best[acodec!=none]"
     if selection == "audio:mp3":
-        return "bestaudio"
+        return "bestaudio/best[acodec!=none]"
     raise MediaError("Неверный формат.")
 
 
@@ -285,6 +334,12 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
             raise MediaError("Не удалось получить полный трек из Яндекс Музыки.",
                              diagnostic=type(exc).__name__) from exc
     selector = format_selector(selection)
+    # Facebook may expose separate DASH video-only streams in metadata, but
+    # only opaque muxed `hd`/`sd` aliases during download. Preserve the chosen
+    # selector first and fall back to those aliases if the streams do not match.
+    if (selection.startswith("video:")
+            and (urlparse(url).hostname or "").lower().removeprefix("www.") in {"facebook.com", "m.facebook.com"}):
+        selector += "/hd/sd"
     last_disk_check = 0.0
 
     def hook(data: dict[str, Any]) -> None:
@@ -318,9 +373,13 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
         opts["download_ranges"] = download_range_func(None, [clip_range])
         opts["force_keyframes_at_cuts"] = True
     source_url, _ = _source_for_extraction(url)
+    if (urlparse(url).hostname or "").lower() in {"instagram.com", "www.instagram.com"}:
+        opts["impersonate"] = ImpersonateTarget("chrome")
     if source_url != url:
         opts["http_headers"] = {"Referer": url}
-    if selection == "audio:mp3":
+    if selection == "audio:m4a":
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}]
+    elif selection == "audio:mp3":
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.extract_info(source_url, download=True)

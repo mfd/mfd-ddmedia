@@ -63,8 +63,6 @@ class BugReportStore:
         return self.root / f"BR-{ticket_id:06d}"
 
     def create_pending(self, description: str, *, chat_id: int, message_id: int) -> dict:
-        if not description.strip():
-            raise ValueError("A bug report needs a description")
         with self._locked():
             numbers = [int(match.group(1)) for entry in self.root.iterdir()
                        if entry.is_dir() and (match := TICKET_NAME.fullmatch(entry.name))]

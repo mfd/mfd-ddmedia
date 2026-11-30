@@ -8,18 +8,98 @@ import re
 import shutil
 import socket
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import requests
 
 
 YANDEX_HOSTS = frozenset({"music.yandex.ru", "music.yandex.com",
                          "www.music.yandex.ru", "www.music.yandex.com"})
+MAX_PLAYLIST_TRACKS = 5000
+
+
+class _TrackTitleParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title = ""
+        self.in_title = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        values = dict(attrs)
+        if tag.lower() == "meta" and values.get("property", "").lower() == "og:title":
+            self.title = values.get("content", "").strip()
+        elif tag.lower() == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self.in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title and not self.title:
+            self.title += data.strip()
+
+
+def fallback_search_url(url: str) -> str | None:
+    """Build a YouTube search URL from the public track page title, when available."""
+    try:
+        response = requests.get(url, timeout=(5, 8), headers={
+            "User-Agent": "TelegramBot (like TwitterBot)"
+        })
+        response.raise_for_status()
+        parser = _TrackTitleParser()
+        parser.feed(response.text[:1_000_000])
+        title = re.sub(r"\s*[—|]\s*Яндекс Музыка.*$", "", parser.title, flags=re.I).strip()
+        if not title:
+            return None
+        return "https://www.youtube.com/results?search_query=" + quote_plus(title)
+    except Exception:
+        return None
 
 
 def is_yandex_music_url(url: str) -> bool:
     return (urlparse(url).hostname or "").lower() in YANDEX_HOSTS
+
+
+def playlist_reference(url: str) -> str | None:
+    if not is_yandex_music_url(url):
+        return None
+    match = re.fullmatch(r"/playlists/([A-Za-z0-9._-]{3,100})", urlparse(url).path.rstrip("/"))
+    return match.group(1) if match else None
+
+
+def playlist_metadata(url: str) -> dict:
+    from yandex_music import Client
+
+    playlist_id = playlist_reference(url)
+    if not playlist_id:
+        raise ValueError("Пришлите ссылку на плейлист Яндекс Музыки.")
+    token = os.environ.get("YANDEX_MUSIC_TOKEN", "").strip()
+    if not token:
+        raise ValueError("Яндекс Музыка пока не подключена: нужен токен аккаунта с подпиской Плюс.")
+    playlist = Client(token).init().playlist(playlist_id)
+    if not playlist:
+        raise ValueError("Плейлист недоступен подключённому аккаунту Яндекс Музыки.")
+    items = playlist.tracks or []
+    if len(items) > MAX_PLAYLIST_TRACKS:
+        raise ValueError(f"Плейлист содержит больше {MAX_PLAYLIST_TRACKS} треков и пока слишком велик для бота.")
+    tracks = []
+    for item in items:
+        track_id = str(getattr(item, "id", "") or "")
+        if not track_id.isdigit():
+            continue
+        track = getattr(item, "track", None)
+        artists = ", ".join(str(artist.name) for artist in (getattr(track, "artists", None) or [])
+                            if getattr(artist, "name", None))
+        tracks.append({"id": track_id, "title": str(getattr(track, "title", None) or "Трек")[:160],
+                       "artist": artists[:160]})
+    if not tracks:
+        raise ValueError("В плейлисте нет доступных треков.")
+    return {"kind": "yandex_playlist", "id": playlist_id, "url": url,
+            "title": str(playlist.title or "Плейлист")[:200], "tracks": tracks,
+            "track_count": len(tracks)}
 
 
 def track_reference(url: str) -> tuple[str, str | None]:
@@ -103,14 +183,20 @@ def _download_stream(url: str, target: Path, max_bytes: int, min_free_bytes: int
 
 
 def metadata(url: str) -> dict:
+    if playlist_reference(url):
+        return playlist_metadata(url)
     track = _track(url)
     bitrate = max(item.bitrate_in_kbps for item in _full_mp3_variants(track))
     duration = (track.duration_ms or 0) / 1000 or None
     artists = ", ".join(artist.name for artist in track.artists if getattr(artist, "name", None))
+    albums = getattr(track, "albums", None) or []
+    album = str(getattr(albums[0], "title", "") or "")[:200] if albums else ""
     cover = track.get_cover_url("400x400") if track.cover_uri else ""
     formats = [{"ext": "mp3", "vcodec": "none", "acodec": "mp3", "abr": bitrate,
                 "size": int(duration * bitrate * 1000 / 8) if duration else None}]
     return {"id": str(track.id), "url": url, "title": str(track.title or "Трек")[:300],
+            "artist": artists[:200], "track": str(track.title or "Трек")[:300],
+            "album": album,
             "channel": artists[:200], "channel_url": "", "webpage_url": url,
             "duration": duration, "thumbnail": cover, "upload_date": None,
             "view_count": None, "like_count": None, "comment_count": None,

@@ -9,6 +9,16 @@ from media_bot.media.url_validation import validate_platform_url
 
 
 class URLValidationTests(unittest.TestCase):
+    def test_twitch_vods_and_clips(self):
+        for url in (
+            "https://www.twitch.tv/videos/2933626360",
+            "https://www.twitch.tv/example/clip/HelpfulClip",
+            "https://clips.twitch.tv/HelpfulClip",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(validate_platform_url(url))
+        self.assertIsNotNone(validate_platform_url("https://www.twitch.tv/example"))
+
     def test_youtube_video_urls(self):
         for url in (
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
