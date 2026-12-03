@@ -24,6 +24,7 @@ for path in "$old_home" "$new_home"; do
 done
 
 ssh "$old_host" 'test -f "$HOME/media-bot-app/media_bot/app.py"'
+ssh "$old_host" 'test -f "$HOME/media-bot-app/secrets.env" && test -d "$HOME/media-bot-data" && test -d "$HOME/media-bot-api-data" && test -d "$HOME/media-bot-api-bin" && test -d "$HOME/media-bot-api-root" && test -f "$HOME/.config/media-bot/tls/privkey.pem"'
 ssh "$new_host" 'test -f "$HOME/media-bot-app/media_bot/app.py" && test -x "$HOME/media-bot-venv/bin/python"'
 old_arch="$(ssh "$old_host" uname -m)"
 new_arch="$(ssh "$new_host" uname -m)"
@@ -46,10 +47,13 @@ fi
 ssh "$new_host" 'if systemctl is-active --quiet media-bot.service; then echo "New bot is already running" >&2; exit 1; fi'
 
 temporary_dir="$(mktemp -d)"
+archive_name="migration-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
+remote_archive="media-bot-deploy/$archive_name"
 old_stopped=0
 completed=0
 cleanup() {
   rm -rf "$temporary_dir"
+  ssh "$new_host" "rm -f \"\$HOME/$remote_archive\"" || true
   if (( old_stopped && ! completed )); then
     echo "Migration failed; attempting to restart the old bot." >&2
     ssh -tt "$new_host" 'sudo systemctl stop media-bot.service telegram-bot-api.service' || true
@@ -60,6 +64,20 @@ trap cleanup EXIT
 
 ssh "$old_host" 'cat /etc/systemd/system/media-bot.service' > "$temporary_dir/media-bot.service"
 ssh "$old_host" 'cat /etc/systemd/system/telegram-bot-api.service' > "$temporary_dir/telegram-bot-api.service"
+active_env="$(sed -n 's/^EnvironmentFile=//p' "$temporary_dir/media-bot.service" | head -n 1)"
+api_env="$(sed -n 's/^EnvironmentFile=//p' "$temporary_dir/telegram-bot-api.service" | head -n 1)"
+if [[ "$active_env" != "$api_env" ]]; then
+  echo "The two services use different environment files; inspect them before migration." >&2
+  exit 1
+fi
+case "$active_env" in
+  "$old_home/media-bot-app/secrets.env") legacy_env=0 ;;
+  "$old_home/.config/youtube-bot/secrets.env") legacy_env=1 ;;
+  *) echo "Unsupported active EnvironmentFile path: $active_env" >&2; exit 1 ;;
+esac
+if (( legacy_env )); then
+  ssh "$old_host" 'test -f "$HOME/.config/youtube-bot/secrets.env"'
+fi
 python3 - "$temporary_dir" "$old_home" "$new_home" "$old_user" "$new_user" "$old_group" "$new_group" <<'PY'
 from pathlib import Path
 import re
@@ -72,6 +90,7 @@ for name in ("media-bot.service", "telegram-bot-api.service"):
     text = text.replace(old_home + "/", new_home + "/")
     text = re.sub(r"(?m)^User=" + re.escape(old_user) + r"$", "User=" + new_user, text)
     text = re.sub(r"(?m)^Group=" + re.escape(old_group) + r"$", "Group=" + new_group, text)
+    text = re.sub(r"(?m)^EnvironmentFile=.*$", "EnvironmentFile=" + new_home + "/media-bot-app/secrets.env", text)
     path.write_text(text)
 PY
 
@@ -79,8 +98,19 @@ echo "Stopping the old bot for a consistent SQLite and media copy..."
 old_stopped=1
 ssh -tt "$old_host" 'sudo systemctl stop media-bot.service telegram-bot-api.service'
 
-ssh "$old_host" 'tar -C "$HOME" -czf - media-bot-app/secrets.env media-bot-data media-bot-api-bin media-bot-api-root media-bot-api-data .config/media-bot/tls' \
-  | ssh "$new_host" 'tar -C "$HOME" -xzf -'
+echo "Creating a private migration archive on the new server..."
+if (( legacy_env )); then
+  ssh "$old_host" 'tar -C "$HOME" -czf - media-bot-app/secrets.env media-bot-data media-bot-api-bin media-bot-api-root media-bot-api-data .config/media-bot/tls .config/youtube-bot/secrets.env' \
+    | ssh "$new_host" "umask 077; cat > \"\$HOME/$remote_archive\""
+else
+  ssh "$old_host" 'tar -C "$HOME" -czf - media-bot-app/secrets.env media-bot-data media-bot-api-bin media-bot-api-root media-bot-api-data .config/media-bot/tls' \
+    | ssh "$new_host" "umask 077; cat > \"\$HOME/$remote_archive\""
+fi
+ssh "$new_host" "test \"\$(stat -c %a \"\$HOME/$remote_archive\")\" = 600 && tar -tzf \"\$HOME/$remote_archive\" >/dev/null"
+ssh "$new_host" "tar -C \"\$HOME\" -xzf \"\$HOME/$remote_archive\""
+if (( legacy_env )); then
+  ssh "$new_host" 'install -m 600 "$HOME/.config/youtube-bot/secrets.env" "$HOME/media-bot-app/secrets.env"'
+fi
 ssh "$new_host" "python3 - '$old_home' '$new_home'" <<'PY'
 from pathlib import Path
 import sys
@@ -90,11 +120,12 @@ path = Path(new_home) / "media-bot-app/secrets.env"
 text = path.read_text()
 path.write_text(text.replace(old_home + "/", new_home + "/"))
 PY
+ssh "$new_host" 'chmod 600 "$HOME/media-bot-app/secrets.env"; test -f "$HOME/media-bot-data/jobs.sqlite3"; test -x "$HOME/media-bot-api-bin/telegram-bot-api"'
 scp "$temporary_dir/media-bot.service" "$temporary_dir/telegram-bot-api.service" \
   "$new_host:media-bot-deploy/"
 ssh -tt "$new_host" 'sudo install -m 644 "$HOME/media-bot-deploy/media-bot.service" /etc/systemd/system/media-bot.service && sudo install -m 644 "$HOME/media-bot-deploy/telegram-bot-api.service" /etc/systemd/system/telegram-bot-api.service && sudo systemctl daemon-reload && rm -f "$HOME/media-bot-deploy/media-bot.service" "$HOME/media-bot-deploy/telegram-bot-api.service" && mkdir -p "$HOME/media-bot-api-tmp" && chmod 700 "$HOME/media-bot-api-tmp" && chmod 600 "$HOME/media-bot-app/secrets.env" "$HOME/.config/media-bot/tls/privkey.pem" && sudo systemctl enable --now telegram-bot-api.service media-bot.service'
 sleep 10
-ssh "$new_host" 'systemctl is-active --quiet telegram-bot-api.service media-bot.service'
+ssh "$new_host" 'systemctl is-active --quiet telegram-bot-api.service && systemctl is-active --quiet media-bot.service'
 
 completed=1
 echo "Both services are active on $new_host. The old services remain stopped."
