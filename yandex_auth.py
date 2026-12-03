@@ -1,4 +1,4 @@
-"""Authorize Yandex Music interactively and store its token outside the app tree."""
+"""Authorize Yandex Music interactively and update the app's private env file."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-ENV_FILE = Path.home() / ".config" / "youtube-bot" / "secrets.env"
+ENV_FILE = Path(__file__).resolve().parent / "secrets.env"
 
 
 def ensure_env_file(path: Path) -> None:

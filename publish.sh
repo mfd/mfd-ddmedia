@@ -11,6 +11,7 @@ if [[ ! "$version" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; the
 fi
 
 remote="mfd-bot"
+remote_deploy_dir="/home/aiagent/media-bot-deploy"
 temporary_dir="$(mktemp -d)"
 trap 'rm -rf "$temporary_dir"' EXIT
 archive="$temporary_dir/media-bot-release-$version.tar.gz"
@@ -25,8 +26,12 @@ else
 fi
 tar -czf "$archive" -C "$project_dir" \
   main.py notify.py yandex_auth.py deploy.sh deploy_remote.sh publish.sh CHANGELOG.txt \
-  README.md INSTALLATION.md AGENTS.md bugreports_cli.py \
-  config.example.env requirements.txt media_bot tests
+  README.md README.ru.md INSTALLATION.md AGENTS.md .gitignore bugreports_cli.py \
+  config.example.env requirements.txt media_bot tests docs scripts
 
-scp -O -o ConnectTimeout=15 "$archive" "$project_dir/deploy_remote.sh" "$remote:/home/aiagent/"
-ssh -o ConnectTimeout=15 -tt "$remote" "bash /home/aiagent/deploy_remote.sh '$version'"
+ssh -o ConnectTimeout=15 "$remote" "mkdir -p '$remote_deploy_dir' && chmod 700 '$remote_deploy_dir'"
+scp -O -o ConnectTimeout=15 "$archive" "$remote:$remote_deploy_dir/"
+scp -O -o ConnectTimeout=15 "$project_dir/deploy_remote.sh" \
+  "$remote:$remote_deploy_dir/deploy_remote-$version.sh"
+ssh -o ConnectTimeout=15 -tt "$remote" \
+  "bash '$remote_deploy_dir/deploy_remote-$version.sh' '$version'"

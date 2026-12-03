@@ -10,7 +10,7 @@ The bot supports links handled by `yt-dlp`, including many YouTube, Instagram, T
 
 The interface offers English and Russian. Users can revisit their downloads in **My Files** and change download, compatibility and caption settings. The owner has an admin panel for service health, storage, history, the changelog and Bug Reports. A screenshot captioned `#bugreport` is saved as a numbered private ticket; see [BUGREPORTS.md](BUGREPORTS.md). Downloads and conversions are processed one at a time to fit a small server.
 
-See [INSTALLATION.md](INSTALLATION.md) for setup, configuration, hosting and local Telegram Bot API instructions. 
+See [INSTALLATION.md](INSTALLATION.md) for setup, configuration, hosting and local Telegram Bot API instructions. Server migration is covered in [docs/MIGRATION.md](docs/MIGRATION.md).
 
 See [CHANGELOG.txt](CHANGELOG.txt) for release history. The owner can open the newest entry from the button on each successful deployment notice.
 

@@ -71,7 +71,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.11.22.21.00"
+SCRIPT_VERSION = "2026.12.03.16.24"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -576,7 +576,8 @@ def result_caption(row, actual_size: int) -> tuple[str, str]:
     if not settings["hide_meta"]:
         lines.append(f"<i>{html.escape(label)} [{actual_size / 1024**2:.1f} МБ]</i>")
     header = "\n".join(lines)
-    description = "" if is_audio or settings["hide_description"] else str(info.get("description") or "").strip()
+    description = ("" if is_audio or info.get("_clip_range") or settings["hide_description"]
+                   else str(info.get("description") or "").strip())
     if not description:
         return header, ""
     visible_header = html.unescape(re.sub(r"<[^>]*>", "", header))

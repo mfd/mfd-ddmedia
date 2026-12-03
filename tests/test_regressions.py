@@ -241,6 +241,16 @@ class BotRegressions(unittest.TestCase):
         self.assertIn("Barajatr is out now", video_caption + video_rest)
         self.assertNotIn("Ссылка на файл", video_caption)
 
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            clip_caption, clip_rest = app_module.result_caption(
+                {**row, "selection": "video:720", "title": "Barajatr [00:35–01:11]",
+                 "metadata": json.dumps({**info, "_clip_range": [35, 71], "duration": 36})},
+                int(2.7 * 1024**2))
+        self.assertIn("Barajatr [00:35–01:11]", clip_caption)
+        self.assertIn("00:00:36", clip_caption)
+        self.assertNotIn("Barajatr is out now", clip_caption)
+        self.assertEqual(clip_rest, "")
+
     def test_admin_users_include_pending_approved_and_message_only_users(self):
         with tempfile.TemporaryDirectory() as directory:
             storage = Storage(Path(directory) / "bot.sqlite")
