@@ -258,7 +258,8 @@ def estimated_size(info: dict[str, Any], selection: str) -> int | None:
     duration = info.get("duration")
     audio = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
     if selection == "audio:mp3":
-        return int(duration * 192_000 / 8) if duration else None
+        bitrate = int(info.get("_mp3_quality") or 192)
+        return int(duration * bitrate * 1000 / 8) if duration else None
     if selection == "audio:m4a":
         choices = [f for f in audio if f.get("ext") == "m4a"] or audio
         chosen = max(choices, key=lambda f: f.get("abr") or f.get("tbr") or 0, default=None)
@@ -318,16 +319,51 @@ def format_selector(selection: str) -> str:
     raise MediaError("Неверный формат.")
 
 
+def limit_video_dimension(path: Path, maximum: int) -> Path:
+    """Downscale a downloaded video when the source has no small format."""
+    if maximum != 360:
+        raise MediaError("Неверное разрешение фрагмента.")
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height",
+         "-of", "json", str(path)], capture_output=True, text=True, timeout=30, check=True)
+    stream = next((item for item in json.loads(probe.stdout).get("streams", [])
+                   if item.get("codec_type") == "video"), {})
+    width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+    if not width or not height:
+        raise MediaError("Не удалось определить разрешение видео.")
+    if min(width, height) <= maximum:
+        return path
+    target = path.with_name("scaled.mp4")
+    scale = f"scale=360:-2" if height > width else "scale=-2:360"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
+             "-threads", "1", "-filter_threads", "1", "-vf", scale,
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", str(target)],
+            capture_output=True, timeout=14400, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        target.unlink(missing_ok=True)
+        raise MediaError("Не удалось уменьшить видео до 360p.") from exc
+    path.unlink()
+    final = path.with_name("media.mp4")
+    target.rename(final)
+    return final
+
+
 def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
                    min_free_bytes: int, max_temp_bytes: int,
                    progress: Callable[[int, int | None], None], cancelled: Callable[[], bool],
                    apple_compatible: bool = True,
-                   clip_range: tuple[int, int] | None = None) -> Path:
+                   clip_range: tuple[int, int] | None = None,
+                   mp3_quality: int = 192,
+                   max_video_dimension: int | None = None) -> Path:
     job_dir.mkdir(parents=True, exist_ok=True)
     if yandex_music.is_yandex_music_url(url):
         try:
             return yandex_music.download(url, selection, job_dir, max_bytes,
-                                         min_free_bytes, max_temp_bytes, progress)
+                                         min_free_bytes, max_temp_bytes, progress, clip_range)
         except ValueError as exc:
             raise MediaError(str(exc), diagnostic=type(exc).__name__) from exc
         except Exception as exc:
@@ -380,13 +416,26 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
     if selection == "audio:m4a":
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}]
     elif selection == "audio:mp3":
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.extract_info(source_url, download=True)
+        if mp3_quality not in range(64, 321):
+            raise MediaError("Неверный битрейт MP3.")
+        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                   "preferredquality": str(mp3_quality)}]
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(source_url, download=True)
+    except DownloadError as exc:
+        if ((urlparse(url).hostname or "").lower().removeprefix("www.") in {
+                "youtube.com", "youtu.be"}
+                and "sign in to confirm" in str(exc).lower() and "not a bot" in str(exc).lower()):
+            raise MediaError("YouTube запросил подтверждение входа и не отдал файл. Попробуйте позже.",
+                             diagnostic=str(exc)) from exc
+        raise
     candidates = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
     if not candidates:
         raise MediaError("Файл не появился после скачивания.")
     final = max(candidates, key=lambda p: p.stat().st_size)
+    if selection.startswith("video:") and max_video_dimension is not None:
+        final = limit_video_dimension(final, max_video_dimension)
     if selection.startswith("video:") and apple_compatible:
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt",

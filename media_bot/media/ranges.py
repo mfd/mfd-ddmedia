@@ -36,3 +36,11 @@ def parse_clip_range(value: str) -> tuple[int, int]:
     if end - start > MAX_CLIP_SECONDS:
         raise ValueError("The selected fragment is too long")
     return start, end
+
+
+def split_timed_url(value: str) -> tuple[str, tuple[int, int] | None]:
+    """Split ``URL MM:SS-MM:SS`` without treating URL query parameters as time."""
+    parts = value.strip().split()
+    if len(parts) != 2 or not re.fullmatch(r"[\d:]+[-–—][\d:]+", parts[1]):
+        return value.strip(), None
+    return parts[0], parse_clip_range(parts[1])

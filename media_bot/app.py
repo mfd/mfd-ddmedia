@@ -31,7 +31,7 @@ from .media.tags import audio_tag_values, write_audio_tags
 from .media.search import candidates as search_candidates
 from .data.storage import Storage
 from .media.url_validation import validate_platform_url
-from .media.ranges import parse_clip_range, MAX_CLIP_SECONDS
+from .media.ranges import parse_clip_range, split_timed_url, MAX_CLIP_SECONDS
 from .ops.error_log import configure_error_log, prune_error_logs, worker_error_stream
 from .ops.bug_reports import BugReportStore, STATUSES as BUG_REPORT_STATUSES
 from .ops.changelog import latest_entry
@@ -71,7 +71,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.03.16.24"
+SCRIPT_VERSION = "2026.12.04.17.10"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -531,8 +531,10 @@ def result_caption(row, actual_size: int) -> tuple[str, str]:
     is_audio = row["selection"].startswith("audio:")
     display_title = audio_output_title(row, info) if is_audio else row["title"]
     if len(display_title) > 160:
-        # Keep the compact trim range visible even when a long title is shortened.
-        range_suffix = re.search(r"( – \[\d{4}-\d{4}m\])$", display_title) if is_audio else None
+        # Keep the requested range visible when a long source title is shortened.
+        suffix_pattern = (r"( – \[\d{4}-\d{4}m\])$" if is_audio else
+                          r"( \[\d{2,}:\d{2}(?::\d{2})?–\d{2,}:\d{2}(?::\d{2})?\])$")
+        range_suffix = re.search(suffix_pattern, display_title)
         if range_suffix:
             display_title = display_title[:160 - len(range_suffix.group(1))].rstrip() + range_suffix.group(1)
         else:
@@ -545,7 +547,9 @@ def result_caption(row, actual_size: int) -> tuple[str, str]:
         preview = info.get("thumbnail")
         if preview and urlparse(preview).scheme in ("http", "https"):
             lines[0] += f' <a href="{html.escape(preview, quote=True)}">#</a>'
-        lines.append(f"<code>{html.escape(source_label(row['url']))} → Telegram</code>")
+        source_name = source_label(row["url"])
+        source_line = html.escape(f"{source_name} → Telegram")
+        lines.append(f"<code>{source_line}</code>" if "." in source_name else source_line)
     date = str(info.get("upload_date") or "")
     metrics = []
     if len(date) == 8 and date.isdigit():
@@ -605,6 +609,25 @@ def compact_audio_range(start: int, end: int) -> str:
         minutes, seconds = divmod(max(0, int(seconds)), 60)
         return f"{minutes:02d}{seconds:02d}"
     return f"[{stamp(start)}-{stamp(end)}m]"
+
+
+def timed_clip_selection(url: str, info: dict) -> tuple[str, int | None]:
+    """Use a compact video or the best available audio for an inline range."""
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if host in {"music.yandex.ru", "music.yandex.com", "soundcloud.com",
+                "on.soundcloud.com", "mixcloud.com"}:
+        rates = [fmt.get("abr") or fmt.get("tbr") for fmt in info.get("formats", [])
+                 if fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")]
+        quality = max(64, min(320, max((int(rate) for rate in rates
+                                     if isinstance(rate, (int, float)) and rate > 0), default=320)))
+        return "audio:mp3", quality
+    heights = offered_heights(info)
+    height = 360 if 360 in heights else max((item for item in heights if item < 360), default=None)
+    if height is None:
+        if any(fmt.get("vcodec") not in (None, "none") for fmt in info.get("formats", [])):
+            return "video:best", None
+        raise MediaError("Источник не отдал видеодорожку для этого фрагмента.")
+    return f"video:{height}" + (":portrait" if is_portrait(info) else ""), None
 
 
 def artist_track_title(title: str, artist: str) -> str:
@@ -792,11 +815,12 @@ async def change_status(job_id: str, text: str, *, force: bool = False, link_url
         entities.append(MessageEntity(type="text_link", offset=0,
                                       length=len(display_title.encode("utf-16-le")) // 2,
                                       url=row["url"]))
-    entities.append(MessageEntity(
-        type="code",
-        offset=len((display_title + "\n").encode("utf-16-le")) // 2,
-        length=len(source_line.encode("utf-16-le")) // 2,
-    ))
+    if "." in source_label(row["url"]):
+        entities.append(MessageEntity(
+            type="code",
+            offset=len((display_title + "\n").encode("utf-16-le")) // 2,
+            length=len(source_line.encode("utf-16-le")) // 2,
+        ))
     if link_url:
         prefix = text + "\n"
         entities.append(MessageEntity(type="text_link", offset=len(prefix.encode("utf-16-le")) // 2,
@@ -1750,6 +1774,7 @@ async def receive_url(message: Message) -> None:
             clip_info = dict(source_info)
             clip_info["_clip_range"] = [start, end]
             clip_info["duration"] = end - start
+            clip_info["formats"] = [{**fmt, "size": None} for fmt in source_info.get("formats", [])]
             title = f"{source['title']} [{start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}]"
             new_id = storage.add_job(source["owner_id"], source["url"], title, clip_info,
                                      options["selection"], message.message_id,
@@ -1812,6 +1837,11 @@ async def receive_url(message: Message) -> None:
     elif message.chat.type in ("group", "supergroup"):
         return
     try:
+        raw, inline_range = split_timed_url(raw)
+    except ValueError:
+        await message.answer(tr(storage.settings(message.from_user.id)["language"], "clip_bad_range"))
+        return
+    try:
         url = normalize_media_url(raw)
     except MediaError as exc:
         if message.chat.type == "private" or raw.startswith(("http://", "https://")):
@@ -1872,6 +1902,41 @@ async def receive_url(message: Message) -> None:
         log.warning("Metadata failed for %s: %s: %s", _safe_log_url(url),
                     type(exc).__name__, _safe_log_detail(str(exc)))
         await waiting.edit_text("Не удалось получить данные. Проверьте ссылку и доступность ролика.")
+        return
+    if inline_range:
+        start, end = inline_range
+        duration = info.get("duration")
+        if info.get("kind") == "yandex_playlist" or (duration and end > int(float(duration))):
+            await waiting.edit_text("Тайминг должен находиться внутри одного трека или ролика.")
+            return
+        if storage.queued_count() >= MAX_QUEUE_LENGTH:
+            await waiting.edit_text(tr(storage.settings(message.from_user.id)["language"], "queue_full"))
+            return
+        try:
+            selection, mp3_quality = timed_clip_selection(url, info)
+        except MediaError as exc:
+            await waiting.edit_text(str(exc))
+            return
+        clip_info = dict(info)
+        clip_info["_clip_range"] = [start, end]
+        clip_info["duration"] = end - start
+        clip_info["formats"] = [{**fmt, "size": None} for fmt in info.get("formats", [])]
+        if mp3_quality:
+            clip_info["_mp3_quality"] = mp3_quality
+        if selection.startswith("video:"):
+            clip_info["_clip_max_dimension"] = 360
+        if message.chat.type in ("group", "supergroup") and request_command in {"/dd", "/download"}:
+            clip_info["_source_request_message_id"] = message.message_id
+        estimate = estimated_size(clip_info, selection)
+        limit = available_file_limit(shutil.disk_usage(DATA_DIR).free)
+        if estimate is not None and estimate > limit:
+            await waiting.edit_text(capacity_message(estimate, limit))
+            return
+        title = f"{info['title']} [{format_audio_range(start, end)}]"
+        job_id = storage.add_job(message.chat.id, url, title, clip_info, selection,
+                                 waiting.message_id, requester_id=message.from_user.id)
+        await change_status(job_id, "В очереди", force=True)
+        queue_event.set()
         return
     if info.get("kind") == "yandex_playlist":
         card_id = storage.add_card(message.chat.id, url, info["title"], info,
@@ -2383,6 +2448,10 @@ async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
     audio_edit = metadata.get("_audio_edit")
     clip_range = metadata.get("_clip_range")
     clip_args = [str(int(clip_range[0])), str(int(clip_range[1]))] if clip_range else []
+    if metadata.get("_mp3_quality"):
+        clip_args.extend(["--mp3-quality", str(int(metadata["_mp3_quality"]))])
+    if metadata.get("_clip_max_dimension"):
+        clip_args.extend(["--max-video-dimension", str(int(metadata["_clip_max_dimension"]))])
     async def execute(command: list[str], output_root: Path) -> Path:
         with worker_error_stream(DATA_DIR) as error_stream:
             process = await asyncio.create_subprocess_exec(

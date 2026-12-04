@@ -21,11 +21,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from media_bot.web.links import public_filename
 from media_bot.media.kinescope import manifest_from_page
 from media_bot.i18n import tr
-from media_bot.media.downloader import estimated_size
+from media_bot.media.downloader import download_media, estimated_size, limit_video_dimension
 from media_bot.media.downloader import extract_metadata, MediaError, _best_thumbnail
 from yt_dlp.utils import DownloadError
 from media_bot.media.filenames import audio_filename
-from media_bot.media.ranges import parse_clip_range
+from media_bot.media.ranges import parse_clip_range, split_timed_url
 from media_bot.data.storage import Storage
 from media_bot.media.url_validation import validate_platform_url
 from media_bot.ops.error_log import prune_error_logs
@@ -96,6 +96,124 @@ class BotRegressions(unittest.TestCase):
         self.assertEqual(parse_clip_range("1:03:03-1:05:03"), (3783, 3903))
         with self.assertRaises(ValueError):
             parse_clip_range("1:06:35-1:05:51")
+
+    def test_timed_url_suffix(self):
+        url = "https://www.youtube.com/watch?v=Hq4BDqiwETE"
+        self.assertEqual(split_timed_url(f"{url} 0:35-1:11"), (url, (35, 71)))
+        self.assertEqual(split_timed_url(url), (url, None))
+        with self.assertRaises(ValueError):
+            split_timed_url(f"{url} 0:35-1:99")
+
+    def test_timed_clip_selects_video_or_best_audio_by_service(self):
+        video = {"formats": [{"height": 360, "width": 640, "vcodec": "avc1", "acodec": "none"}]}
+        audio = {"formats": [{"vcodec": "none", "acodec": "mp3", "abr": 320}]}
+        self.assertEqual(app_module.timed_clip_selection(
+            "https://www.youtube.com/watch?v=Hq4BDqiwETE", video), ("video:360", None))
+        self.assertEqual(app_module.timed_clip_selection(
+            "https://music.yandex.ru/track/123", audio), ("audio:mp3", 320))
+        self.assertEqual(app_module.timed_clip_selection(
+            "https://www.instagram.com/reel/Example/",
+            {"formats": [{"vcodec": "h264", "acodec": "aac"}]}), ("video:best", None))
+
+    def test_timed_video_is_reduced_to_360p(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.mp4"
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            "-f", "lavfi", "-i", "testsrc=size=640x480:rate=5",
+                            "-t", "1", "-threads", "1", "-pix_fmt", "yuv420p", str(source)],
+                           check=True, capture_output=True, timeout=30)
+            target = limit_video_dimension(source, 360)
+            result = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                     "stream=width,height", "-of", "json", str(target)],
+                                    check=True, capture_output=True, text=True, timeout=30)
+            stream = json.loads(result.stdout)["streams"][0]
+            self.assertEqual((stream["width"], stream["height"]), (480, 360))
+
+    def test_timed_url_queues_video_without_format_card(self):
+        url = "https://www.youtube.com/watch?v=Hq4BDqiwETE"
+        info = {"title": "Видео", "duration": 120, "formats": [
+            {"height": 360, "width": 640, "vcodec": "avc1", "acodec": "none",
+             "size": 900_000_000, "tbr": 600},
+        ]}
+        waiting = SimpleNamespace(message_id=99, edit_text=AsyncMock(), delete=AsyncMock())
+        message = SimpleNamespace(text=f"{url} 0:35-1:11", message_id=42,
+                                  chat=SimpleNamespace(type="private", id=1),
+                                  from_user=SimpleNamespace(id=1), answer=AsyncMock(return_value=waiting))
+        fake_storage = MagicMock()
+        fake_storage.pop_prompt.return_value = None
+        fake_storage.queued_count.return_value = 0
+        fake_storage.settings.return_value = {"language": "ru"}
+        fake_storage.add_job.return_value = "clip-job"
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "chat_allowed", return_value=True), \
+             patch.object(app_module, "maintenance_active", return_value=False), \
+             patch.object(app_module, "disk_critical", return_value=False), \
+             patch.object(app_module, "fetch_metadata", new=AsyncMock(return_value=info)), \
+             patch.object(app_module, "change_status", new=AsyncMock()), \
+             patch.object(app_module, "available_file_limit", return_value=1_000_000_000), \
+             patch.object(app_module, "queue_event") as event:
+            asyncio.run(app_module.receive_url(message))
+        args = fake_storage.add_job.call_args.args
+        self.assertEqual(args[4], "video:360")
+        self.assertEqual(args[3]["_clip_range"], [35, 71])
+        self.assertEqual(args[3]["duration"], 36)
+        self.assertEqual(args[3]["_clip_max_dimension"], 360)
+        self.assertIsNone(args[3]["formats"][0]["size"])
+        event.set.assert_called_once()
+
+    def test_yandex_timed_clip_keeps_best_source_bitrate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            variant = SimpleNamespace(bitrate_in_kbps=320, get_direct_link=lambda timeout: "https://music.example/audio")
+            track = SimpleNamespace(duration_ms=120_000)
+
+            def stream(_url, target, *_args):
+                target.write_bytes(b"complete source")
+
+            def media_command(args, **_kwargs):
+                if args[0] == "ffprobe":
+                    return SimpleNamespace(stdout="120\n")
+                Path(args[-1]).write_bytes(b"clip")
+                return SimpleNamespace(stdout="")
+
+            with patch.object(yandex_music, "_track", return_value=track), \
+                 patch.object(yandex_music, "_full_mp3_variants", return_value=[variant]), \
+                 patch.object(yandex_music, "_download_stream", side_effect=stream), \
+                 patch.object(yandex_music.shutil, "disk_usage", return_value=SimpleNamespace(free=10**9)), \
+                 patch.object(yandex_music.subprocess, "run", side_effect=media_command) as run:
+                result = yandex_music.download("https://music.yandex.ru/track/1", "audio:mp3",
+                                               folder, 10**8, 10**7, 10**8, clip_range=(35, 71))
+            self.assertEqual(result.name, "yandex-clip.mp3")
+            self.assertFalse((folder / "yandex-source.mp3").exists())
+            self.assertIn("320k", run.call_args.args[0])
+            self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-t") + 1], "36")
+
+    def test_timed_yandex_url_queues_mp3(self):
+        url = "https://music.yandex.ru/track/1"
+        info = {"title": "Песня", "duration": 120,
+                "formats": [{"vcodec": "none", "acodec": "mp3", "abr": 320,
+                             "size": 5_000_000}]}
+        waiting = SimpleNamespace(message_id=99, edit_text=AsyncMock(), delete=AsyncMock())
+        message = SimpleNamespace(text=f"{url} 0:35-1:11", message_id=42,
+                                  chat=SimpleNamespace(type="private", id=1),
+                                  from_user=SimpleNamespace(id=1), answer=AsyncMock(return_value=waiting))
+        fake_storage = MagicMock()
+        fake_storage.pop_prompt.return_value = None
+        fake_storage.queued_count.return_value = 0
+        fake_storage.settings.return_value = {"language": "ru"}
+        fake_storage.add_job.return_value = "clip-job"
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "chat_allowed", return_value=True), \
+             patch.object(app_module, "maintenance_active", return_value=False), \
+             patch.object(app_module, "disk_critical", return_value=False), \
+             patch.object(app_module, "fetch_metadata", new=AsyncMock(return_value=info)), \
+             patch.object(app_module, "change_status", new=AsyncMock()), \
+             patch.object(app_module, "available_file_limit", return_value=1_000_000_000):
+            asyncio.run(app_module.receive_url(message))
+        args = fake_storage.add_job.call_args.args
+        self.assertEqual(args[4], "audio:mp3")
+        self.assertEqual(args[3]["_mp3_quality"], 320)
+        self.assertEqual(args[3]["_clip_range"], [35, 71])
 
     def test_instagram_metadata_retries_three_times_with_status(self):
         waiting = SimpleNamespace(edit_text=AsyncMock())
@@ -250,6 +368,46 @@ class BotRegressions(unittest.TestCase):
         self.assertIn("00:00:36", clip_caption)
         self.assertNotIn("Barajatr is out now", clip_caption)
         self.assertEqual(clip_rest, "")
+
+    def test_youtube_source_line_is_plain_text(self):
+        info = {"webpage_url": "https://www.youtube.com/watch?v=Hq4BDqiwETE",
+                "_clip_range": [35, 71], "duration": 36}
+        row = {"metadata": json.dumps(info), "requester_id": 1, "owner_id": 1,
+               "selection": "video:360", "title": "Видео [00:35–01:11]", "url": info["webpage_url"]}
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {
+            "hide_title": 0, "hide_meta": 0, "hide_description": 0,
+            "collapse_description": 0})
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            caption, _ = app_module.result_caption(row, 2_000_000)
+        self.assertIn("\nYouTube → Telegram\n", caption)
+        self.assertNotIn("<code>YouTube → Telegram</code>", caption)
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            long_caption, _ = app_module.result_caption(
+                {**row, "title": "Очень длинное название " * 12 + "[00:35–01:11]"}, 2_000_000)
+        self.assertIn("[00:35–01:11]", long_caption)
+        status_row = {**row, "status": "downloading", "status_message_id": None}
+        fake_storage = SimpleNamespace(get=lambda _job_id: status_row,
+                                       update=MagicMock(), settings=fake_storage.settings)
+        fake_bot = SimpleNamespace(send_message=AsyncMock(
+            return_value=SimpleNamespace(message_id=10)))
+        with patch.object(app_module, "storage", fake_storage, create=True), \
+             patch.object(app_module, "bot", fake_bot, create=True), \
+             patch.object(app_module, "is_owner", return_value=True):
+            asyncio.run(app_module.change_status("job", "В очереди", force=True))
+        self.assertFalse(any(entity.type == "code" for entity in
+                             fake_bot.send_message.await_args.kwargs["entities"]))
+
+    def test_youtube_bot_gate_has_specific_download_error(self):
+        ydl = MagicMock()
+        ydl.__enter__.return_value.extract_info.side_effect = DownloadError(
+            "Sign in to confirm you're not a bot")
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("media_bot.media.downloader.yt_dlp.YoutubeDL", return_value=ydl):
+            with self.assertRaises(MediaError) as raised:
+                download_media("https://www.youtube.com/watch?v=Hq4BDqiwETE", "video:360",
+                               Path(directory), 10**8, 10**7, 10**8,
+                               lambda *_: None, lambda: False, clip_range=(35, 71))
+        self.assertIn("подтверждение входа", str(raised.exception))
 
     def test_admin_users_include_pending_approved_and_message_only_users(self):
         with tempfile.TemporaryDirectory() as directory:

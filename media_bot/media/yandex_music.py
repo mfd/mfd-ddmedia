@@ -205,7 +205,8 @@ def metadata(url: str) -> dict:
 
 
 def download(url: str, selection: str, directory: Path, max_bytes: int,
-             min_free_bytes: int, max_temp_bytes: int, progress=lambda _amount, _total: None) -> Path:
+             min_free_bytes: int, max_temp_bytes: int, progress=lambda _amount, _total: None,
+             clip_range: tuple[int, int] | None = None) -> Path:
     if selection not in {"audio:mp3", "audio:m4a"}:
         raise ValueError("У Яндекс Музыки доступна только аудиодорожка.")
     track = _track(url)
@@ -229,6 +230,24 @@ def download(url: str, selection: str, directory: Path, max_bytes: int,
     if expected_duration > 45 and actual_duration < expected_duration * 0.8:
         source.unlink(missing_ok=True)
         raise ValueError("Яндекс Музыка вернула только фрагмент вместо полного трека.")
+    if clip_range:
+        start, end = clip_range
+        if end > actual_duration + 1:
+            source.unlink(missing_ok=True)
+            raise ValueError("Конец фрагмента выходит за пределы трека.")
+        codec = "libmp3lame" if selection == "audio:mp3" else "aac"
+        bitrate = min(320, variant.bitrate_in_kbps) if selection == "audio:mp3" else 192
+        target = directory / ("yandex-clip.mp3" if selection == "audio:mp3" else "yandex-clip.m4a")
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-ss", str(start), "-i", str(source), "-t", str(end - start),
+                        "-vn", "-threads", "1", "-c:a", codec,
+                        "-b:a", f"{bitrate}k", str(target)],
+                       capture_output=True, timeout=3600, check=True)
+        source.unlink()
+        if not target.is_file() or target.stat().st_size > max_bytes:
+            target.unlink(missing_ok=True)
+            raise ValueError("Готовый аудиофайл превысил допустимый размер задачи.")
+        return target
     if selection == "audio:mp3":
         return source
     target = directory / "yandex-audio.m4a"

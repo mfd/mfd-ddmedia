@@ -25,7 +25,25 @@ def main() -> None:
     _output = protocol_stream()
     install_public_network_guard()
     url, selection, directory, max_file, min_free, max_temp, apple_compatible, *clip = sys.argv[1:]
-    clip_range = (int(clip[0]), int(clip[1])) if len(clip) == 2 else None
+    clip_range = None
+    if clip and not clip[0].startswith("--"):
+        if len(clip) < 2:
+            raise ValueError("Invalid clip range arguments")
+        clip_range = (int(clip[0]), int(clip[1]))
+        clip = clip[2:]
+    mp3_quality = 192
+    max_video_dimension = None
+    while clip:
+        if len(clip) < 2:
+            raise ValueError("Invalid download worker arguments")
+        flag, value = clip[:2]
+        clip = clip[2:]
+        if flag == "--mp3-quality":
+            mp3_quality = int(value)
+        elif flag == "--max-video-dimension":
+            max_video_dimension = int(value)
+        else:
+            raise ValueError("Invalid download worker arguments")
     last_progress = 0.0
 
     def progress(amount: int, total: int | None) -> None:
@@ -38,7 +56,8 @@ def main() -> None:
     try:
         result = download_media(url, selection, Path(directory), int(max_file),
                                 int(min_free), int(max_temp), progress, lambda: False,
-                                apple_compatible == "1", clip_range)
+                                apple_compatible == "1", clip_range, mp3_quality,
+                                max_video_dimension)
     except MediaError as exc:
         print(f"MediaError: {exc}", file=sys.stderr, flush=True)
         emit("error", message=str(exc)[:250])
