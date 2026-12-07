@@ -10,6 +10,10 @@ maintenance="$root/data/maintenance"
 created=0
 swapped=0
 complete=0
+notice_sent=0
+notify_owner() {
+  BOT_ENV_FILE="$root/secrets.env" "$root/venv/bin/python" "$root/bot/notify.py" "$@"
+}
 cleanup() {
   if (( swapped && ! complete )); then
     sudo systemctl stop media-bot.service || true
@@ -18,6 +22,9 @@ cleanup() {
     sudo systemctl start media-bot.service || true
   fi
   (( created == 0 )) || rm -f "$maintenance"
+  if (( notice_sent && ! complete )); then
+    notify_owner '⚠️ Обновление не завершено. Проверьте состояние бота и журнал сервера.' || true
+  fi
   rm -rf "$stage"
   rm -f "$archive" "$root/deploy/deploy-release.sh"
 }
@@ -37,6 +44,8 @@ with sqlite3.connect(sys.argv[1]) as db:
     if db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','downloading','processing','uploading')").fetchone()[0]:
         raise SystemExit('Active jobs exist; wait before deployment')
 PY
+notify_owner '🔧 В боте ведутся технические работы. Скачивание временно приостановлено; сообщу, когда бот снова заработает.'
+notice_sent=1
 sudo systemctl stop media-bot.service
 mv "$root/bot" "$backup"
 swapped=1
@@ -54,5 +63,7 @@ test "$pid" -gt 1
 test "$pid" = "$(systemctl show media-bot.service -p MainPID --value)"
 # A successful deploy must not accumulate old archives/backups.
 complete=1
+rm -f "$maintenance"
+notify_owner --show-changes '✅ Технические работы завершены. Бот снова принимает ссылки.' || true
 rm -rf "$backup"
 echo "Deployed $version"
