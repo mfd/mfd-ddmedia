@@ -13,3 +13,7 @@ deploy/
 telegram-api/
 config/tls/
 bot/tree.txt
+
+# Legacy and current Modal runtime environments (never commit credentials/dependencies).
+/modal-venv/
+/services/modal/venv/

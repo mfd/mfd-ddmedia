@@ -5,19 +5,21 @@ Telegram-бот для скачивания и обработки публичн
 ```text
 mfd-ddmedia/
 ├── bot/                 # исходный код бота
-├── modal_worker/        # GPU-разделение vocals/instrumental на Modal
+├── services/
+│   └── modal/
+│       ├── worker/      # исходники GPU-воркера
+│       └── venv/        # CLI Modal, исключён из Git
 ├── specs/               # спецификации и инструкции
 ├── config.example.env   # шаблон настроек без секретов
 ├── secrets.env          # единственный файл ключей на сервере, права 600
 ├── data/                # SQLite, медиа, багрепорты, журналы
 ├── venv/                # Python бота, пересоздаётся при переезде
-├── modal-venv/          # CLI Modal, пересоздаётся при переезде
 ├── deploy/              # временные файлы обновлений
 ├── config/tls/          # сертификат и приватный TLS-ключ
 └── telegram-api/{bin,data,root,tmp}/
 ```
 
-[Первая установка](specs/INSTALLATION.md) · [Переезд и объединение каталогов](specs/MIGRATION.md) · [Обновление](specs/DEPLOYMENT.md) · [Modal](modal_worker/README.md).
+[Первая установка](specs/INSTALLATION.md) · [Переезд и объединение каталогов](specs/MIGRATION.md) · [Обновление](specs/DEPLOYMENT.md) · [Modal](services/modal/worker/README.md).
 
 Команды выполняются из корня репозитория. Пользователь сервера может называться
 как угодно; скрипты определяют его домашний каталог автоматически. Runtime-файлы,

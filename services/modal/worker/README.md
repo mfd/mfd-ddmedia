@@ -7,7 +7,7 @@
 при запуске контейнера модель один раз загружается в память.
 
 Все команды ниже выполняются из каталога `mfd.ddmedia`, рядом с `bot/`,
-`specs/` и `modal_worker/`.
+`specs/` и `services/`.
 
 ## 1. Аккаунт и расходы
 
@@ -32,8 +32,8 @@
 Нужен Python 3.12. Создайте локальное окружение и установите Modal:
 
 ```bash
-python3.12 -m venv modal-venv
-source modal-venv/bin/activate
+python3.12 -m venv services/modal/venv
+source services/modal/venv/bin/activate
 pip install modal "fastapi[standard]" python-multipart python-dotenv
 modal setup
 python bot/scripts/import_modal_credentials.py
@@ -58,7 +58,7 @@ bash bot/scripts/modal_cli.sh secret create vocal-remover-auth API_TOKEN="<тв�
 ## 4. Деплой
 
 ```bash
-bash bot/scripts/modal_cli.sh deploy modal_worker/modal_vocal_remover.py
+bash bot/scripts/modal_cli.sh deploy services/modal/worker/modal_vocal_remover.py
 ```
 
 Первый деплой установит зависимости и скачает веса модели при сборке образа.

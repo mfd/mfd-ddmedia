@@ -83,8 +83,8 @@ journalctl -u media-bot.service -n 40 --no-pager
 
 ## Modal
 
-Инструкция: [modal_worker/README.md](../modal_worker/README.md).
-CLI ставится в `~/mfd-ddmedia/modal-venv`, команды выполняются через
+Инструкция: [services/modal/worker/README.md](../services/modal/worker/README.md).
+CLI ставится в `~/mfd-ddmedia/services/modal/venv`, команды выполняются через
 `bash bot/scripts/modal_cli.sh`, который читает общий `secrets.env`.
 Учётные данные CLI: `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`;
 HTTP-воркер: `MODAL_VOCAL_URL`, `MODAL_VOCAL_TOKEN`.

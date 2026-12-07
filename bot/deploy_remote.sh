@@ -41,7 +41,7 @@ sudo systemctl stop media-bot.service
 mv "$root/bot" "$backup"
 swapped=1
 mv "$stage/bot" "$root/bot"
-for name in modal_worker specs; do
+for name in services specs; do
   mkdir -p "$root/$name"
   cp -a "$stage/$name/." "$root/$name/"
 done

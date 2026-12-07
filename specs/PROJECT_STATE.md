@@ -9,9 +9,9 @@
 ## Репозиторий и установка
 
 Корень Git перенесён с `bot/` на уровень `mfd.ddmedia`. В репозитории теперь
-`bot/`, `modal_worker/`, `specs/` и корневой `config.example.env`.
+`bot/`, `services/modal/worker/`, `specs/` и корневой `config.example.env`.
 Серверный стандарт — `~/mfd-ddmedia/`: код бота в `bot`, данные в `data`,
-окружения в `venv` и `modal-venv`, Telegram API в `telegram-api/*`.
+окружения в `venv` и `services/modal/venv`, Telegram API в `telegram-api/*`.
 Ключи — один `secrets.env` с правами 600; TLS-файлы — `config/tls`.
 
 [Первая установка](INSTALLATION.md), [переезд и объединение каталогов](MIGRATION.md),
@@ -37,7 +37,7 @@ YouTube, могут мешать отдельным загрузкам.
 в общий env текущей установки. HTTP-токен подготовлен. Воркер развёрнут и проверен на 12-секундном фрагменте: HTTP 200, ZIP
 с vocals.mp3 и instrumental.mp3, оба 320 kbps и 12.04 секунды; оба декодируются.
 Неверный токен возвращает 401, пустой файл — 400. Кнопка вызова воркера в Telegram
-ещё не реализована. Инструкция — [Modal README](../modal_worker/README.md).
+ещё не реализована. Инструкция — [Modal README](../services/modal/worker/README.md).
 
 ## История проверок и дальнейшая работа
 
@@ -47,3 +47,5 @@ YouTube, могут мешать отдельным загрузкам.
 с фиктивными ключами и временной базой.
 Текущая доступность сайтов и время обработки требуют проверки конкретного файла.
 Транскрибация остаётся проектом: [TRANSCRIPTION_PRD](TRANSCRIPTION_PRD.md).
+
+Modal сгруппирован в `services/modal`: исходники в `worker/`, CLI-окружение в `venv/`. Все ключи остаются в корневом `secrets.env`.

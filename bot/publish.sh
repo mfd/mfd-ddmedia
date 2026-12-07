@@ -10,8 +10,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 archive="$tmp/release-$version.tar.gz"
 # Explicit entries: runtime data and secrets never enter the deployment archive.
-COPYFILE_DISABLE=1 tar --exclude=__pycache__ --exclude=.DS_Store --exclude=secrets.env --exclude=.env --exclude=.venv --exclude=tree.txt \
-  -czf "$archive" -C "$root" bot modal_worker specs config.example.env README.md .gitignore
+COPYFILE_DISABLE=1 tar --exclude=__pycache__ --exclude=.DS_Store --exclude=secrets.env --exclude=.env --exclude=.venv --exclude=venv --exclude=tree.txt \
+  -czf "$archive" -C "$root" bot services/modal/worker specs config.example.env README.md .gitignore
 ssh "$remote" "mkdir -p '$remote_root/deploy' && chmod 700 '$remote_root/deploy'"
 scp -O "$archive" "$remote:$remote_root/deploy/"
 scp -O "$root/bot/deploy_remote.sh" "$remote:$remote_root/deploy/deploy-release.sh"

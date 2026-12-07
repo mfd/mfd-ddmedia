@@ -25,7 +25,7 @@ fi
 # Keep a single credentials file; old systemd paths are no longer in use.
 rm -f "$HOME/.config/youtube-bot/secrets.env"
 rm -rf "$HOME/media-bot-app" "$HOME/media-bot-venv" "$root/deploy/relocation-backup"
-if test -x "$root/modal-venv/bin/modal"; then
+if test -x "$root/services/modal/venv/bin/modal"; then
   mkdir -p "$HOME/.local/bin"
   cat > "$HOME/.local/bin/modal" <<EOF
 #!/usr/bin/env bash

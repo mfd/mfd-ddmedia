@@ -11,7 +11,7 @@ DEPLOY_HOST=USER@SERVER bash bot/publish.sh
 ```
 
 Для настроенного SSH-имени `mfd-bot` переменную можно не задавать.
-Скрипт упакует `bot`, `modal_worker`, `specs`, шаблон env и README,
+Скрипт упакует `bot`, `services/modal/worker`, `specs`, шаблон env и README,
 загрузит архив в `~/mfd-ddmedia/deploy`, выполнит тесты в отдельной копии,
 проверит отсутствие активных загрузок, заменит только исходный код и перезапустит
 бота через sudo. При ошибке после замены восстановит предыдущий `bot/`.
@@ -41,6 +41,6 @@ cd ~/mfd-ddmedia
 BOT_ENV_FILE="$PWD/secrets.env" venv/bin/python bot/yandex_auth.py
 ```
 
-Modal деплоится отдельно: [инструкция](../modal_worker/README.md). Его переменные
+Modal деплоится отдельно: [инструкция](../services/modal/worker/README.md). Его переменные
 добавляются в общий env. Наличие endpoint само по себе не добавляет кнопку разделения
 в интерфейс бота.

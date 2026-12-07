@@ -1,6 +1,6 @@
 # MFD.ddmedia
 
-Repository root contains `bot/`, `modal_worker/` and `specs/`.
+Repository root contains `bot/`, `services/modal/worker/` and `specs/`.
 Follow `bot/AGENTS.md` when changing the Telegram bot.
 Server layout and operations are defined in `specs/INSTALLATION.md`,
 `specs/MIGRATION.md` and `specs/DEPLOYMENT.md`.

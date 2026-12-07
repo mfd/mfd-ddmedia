@@ -8,8 +8,8 @@ test ! -e "$root/data/jobs.sqlite3"
 # Prepare a new venv before stopping production. Never move an existing venv.
 python3 -m venv "$root/venv"
 "$root/venv/bin/pip" install -r "$root/bot/requirements.txt"
-python3 -m venv "$root/modal-venv"
-"$root/modal-venv/bin/pip" install modal "fastapi[standard]" python-multipart python-dotenv
+python3 -m venv "$root/services/modal/venv"
+"$root/services/modal/venv/bin/pip" install modal "fastapi[standard]" python-multipart python-dotenv
 sudo -v
 backup="$root/deploy/relocation-backup"
 mkdir -p "$backup"
