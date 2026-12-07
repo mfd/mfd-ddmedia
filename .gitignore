@@ -8,7 +8,7 @@ venv/
 .venvs/
 __pycache__/
 *.pyc
-data/
+/data/
 deploy/
 telegram-api/
 config/tls/
