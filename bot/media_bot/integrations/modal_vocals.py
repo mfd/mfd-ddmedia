@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import html
+import re
 import json
 import secrets
 import shutil
@@ -14,6 +16,7 @@ import zipfile
 from pathlib import Path
 
 import aiohttp
+import mutagen
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import (CallbackQuery, FSInputFile, InputMediaAudio, InlineKeyboardButton,
@@ -141,7 +144,89 @@ async def audio_duration(path: Path) -> int:
         raise VocalTestError('Не удалось определить длительность аудио.') from error
 
 
-def create_router(owner_id: int, data_dir: Path) -> Router:
+
+def track_metadata(path: Path, fallback: dict) -> dict:
+    """Use embedded tags when present; never manufacture album/label/year."""
+    result = dict(fallback)
+    try:
+        tagged = mutagen.File(path, easy=True)
+        tags = tagged.tags if tagged is not None and tagged.tags else {}
+        for field, names in {'title': ('title',), 'artist': ('artist',), 'album': ('album',),
+                             'label': ('organization', 'label'), 'year': ('date', 'originaldate')}.items():
+            value = next((tags.get(name) for name in names if tags.get(name)), None)
+            if value:
+                value = value[0] if isinstance(value, (list, tuple)) else value
+                text = str(value).strip()
+                if field == 'year':
+                    match = re.search(r'\b\d{4}\b', text)
+                    text = match.group() if match else ''
+                if text:
+                    result[field] = text[:200]
+        raw = mutagen.File(path)
+        if raw is not None and raw.tags and not result.get('label'):
+            publisher = raw.tags.get('TPUB')
+            if publisher:
+                result['label'] = str(publisher)[:200]
+    except (OSError, ValueError, mutagen.MutagenError):
+        pass
+    return result
+
+
+def result_details(card: dict, bot_username: str = '') -> str:
+    creator = (f'<a href="https://t.me/{html.escape(bot_username, quote=True)}">@{html.escape(bot_username)}</a>'
+               if bot_username else 'MFD.ddmedia')
+    lines = [f'<i>Создано в {creator}</i>', '']
+    for key, label in [('artist', 'Артист'), ('title', 'Название песни'), ('album', 'Альбом'),
+                       ('label', 'Лейбл'), ('year', 'Год выпуска')]:
+        if card.get(key):
+            lines.append(f'<b>{label}:</b> {html.escape(str(card[key])[:150])}')
+    return '\n'.join(lines)
+
+
+async def prepare_cover(source: Path, folder: Path, bot: Bot, thumbnail: str | None) -> tuple[Path | None, Path | None]:
+    """Prefer embedded artwork, fall back to Telegram's audio thumbnail."""
+    raw_image = folder / 'cover-source'
+    try:
+        tagged = mutagen.File(source)
+        tags = tagged.tags if tagged is not None and tagged.tags else {}
+        artwork = None
+        if hasattr(tags, 'getall') and tags.getall('APIC'):
+            artwork = tags.getall('APIC')[0].data
+        elif tags.get('covr'):
+            artwork = bytes(tags['covr'][0])
+        elif tagged is not None and getattr(tagged, 'pictures', None):
+            artwork = tagged.pictures[0].data
+        if artwork and len(artwork) <= 8 * 1024**2:
+            raw_image.write_bytes(artwork)
+    except (OSError, ValueError, mutagen.MutagenError):
+        pass
+    if not raw_image.exists() and thumbnail:
+        try:
+            await bot.download(thumbnail, destination=raw_image, timeout=15)
+        except Exception:
+            return None, None
+    if not raw_image.exists():
+        return None, None
+    files = [folder / 'cover.jpg', folder / 'thumbnail.jpg']
+    for output, size in zip(files, (1280, 320)):
+        process = await asyncio.create_subprocess_exec(
+            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(raw_image),
+            '-frames:v', '1', '-threads', '1', '-vf',
+            f'scale={size}:{size}:force_original_aspect_ratio=decrease', '-q:v', '4', str(output),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            await asyncio.wait_for(process.wait(), 30)
+        except BaseException:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        if process.returncode or not output.is_file():
+            return None, None
+    return files[0], files[1] if files[1].stat().st_size < 200_000 else None
+
+
+def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Router:
     router = Router(name='admin_modal_vocal_test')
     lock = asyncio.Lock()
     root = data_dir / 'modal-tests'
@@ -251,6 +336,9 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
         if action not in {'preview', 'full'}:
             await query.answer('Неверная кнопка', show_alert=True)
             return
+        if (data_dir / 'maintenance').exists():
+            await query.answer('Идут технические работы. Попробуйте после уведомления о завершении.', show_alert=True)
+            return
         await query.answer()
         if lock.locked():
             await query.message.answer('Разделение уже выполняется. Дождитесь результата.')
@@ -266,6 +354,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                     await bot.download(card['file_id'], destination=source, timeout=120)
                     if not 0 < source.stat().st_size <= MAX_INPUT_BYTES:
                         raise VocalTestError('Аудиофайл пустой или превышает 20 МБ.')
+                    card = track_metadata(source, card)
                     duration = await audio_duration(source)
                     if action == 'full' and duration > MAX_TRACK_SECONDS:
                         raise VocalTestError('Для админ-теста весь трек должен быть не длиннее 10 минут. '
@@ -281,38 +370,42 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                     result = root / key
                     result.mkdir(mode=0o700, exist_ok=True)
                     names = [('original', clip, 'Оригинал'), ('vocals', vocals, 'Вокал'),
-                             ('instrumental', instrumental, 'Инструментал')]
+                             ('instrumental', instrumental, 'Аккомпанемент')]
                     media = []
-                    cover = None
-                    if card.get('thumbnail'):
-                        try:
-                            candidate = temp / 'cover.jpg'
-                            await bot.download(card['thumbnail'], destination=candidate, timeout=15)
-                            if candidate.stat().st_size < 200_000:
-                                cover = candidate
-                        except Exception:
-                            pass
+                    cover, thumb = await prepare_cover(source, temp, bot, card.get('thumbnail'))
                     for name, path, label in names:
-                        track_title = f'{card["title"]} [{label}]'
-                        write_audio_tags(path, {'track': track_title, 'artist': card['artist']}, track_title)
+                        track_title = card['title'] if name == 'original' else f'{card["title"]} [{name}]'
+                        write_audio_tags(path, {'track': track_title, 'artist': card['artist'],
+                                                'album': card.get('album', '')}, track_title)
                         target = result / (name + '.mp3')
                         shutil.copyfile(path, target)
                         target.chmod(0o600)
                         media.append(InputMediaAudio(
                             media=FSInputFile(target), title=track_title[:64],
-                            performer=card['artist'] or None, duration=duration,
-                            thumbnail=FSInputFile(cover) if cover else None))
+                            performer=card['artist'][:64] or None, duration=duration,
+                            thumbnail=FSInputFile(thumb) if thumb else None))
+                    details = result_details(card, bot_username)
+                    if cover:
+                        await bot.send_photo(query.message.chat.id, FSInputFile(cover),
+                                             caption=details, parse_mode='HTML')
+                    else:
+                        await query.message.answer(details, parse_mode='HTML', disable_web_page_preview=True)
                     await bot.send_media_group(query.message.chat.id, media=media, request_timeout=180)
                     card['expires_at'] = time.time() + RESULT_TTL
                     save(key, card)
                     await query.message.answer(
-                        f'Готово: {card["title"]}\n2 дорожки · MP3 320k · {duration // 60:02d}:{duration % 60:02d}\n'
-                        f'Подготовка и разделение: {time.monotonic() - started:.0f} сек\n'
-                        'Скачать файлом (хранятся 2 часа):',
-                        reply_markup=buttons([[
-                            ('Оригинал', f'vtest:original:{key}'), ('Вокал', f'vtest:vocals:{key}'),
-                            ('Инструментал', f'vtest:instrumental:{key}')]]))
-                    await status.edit_text('Готово. Оригинал, вокал и инструментал отправлены выше.')
+                        f'{duration // 60:02d}:{duration % 60:02d} · MP3 320k · '
+                        f'Обработка: {time.monotonic() - started:.0f} сек\n'
+                        'Скачать дорожки (файлы хранятся 2 часа):',
+                        reply_markup=buttons([
+                            [('Оригинал', f'vtest:original:{key}'), ('Вокал', f'vtest:vocals:{key}'),
+                             ('Аккомпанемент', f'vtest:instrumental:{key}')],
+                            [('← Назад', 'menu:home')],
+                        ]))
+                    try:
+                        await status.delete()
+                    except Exception:
+                        pass
             except VocalTestError as error:
                 await status.edit_text(str(error))
             except asyncio.TimeoutError:

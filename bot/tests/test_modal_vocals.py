@@ -69,7 +69,7 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
             (root/(key+'.json')).write_text(json.dumps({
                 'file_id':'fixture','suffix':'.mp3','title':'Song','artist':'Artist',
                 'expires_at':9999999999,'thumbnail':None}))
-            status=SimpleNamespace(edit_text=AsyncMock())
+            status=SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
             message=SimpleNamespace(chat=SimpleNamespace(type='private',id=1),
                                     answer=AsyncMock(return_value=status))
             query=SimpleNamespace(message=message,from_user=SimpleNamespace(id=1),
@@ -91,6 +91,13 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all((root/key/name).is_file() for name in ['original.mp3','vocals.mp3','instrumental.mp3']))
             markup=message.answer.await_args.kwargs['reply_markup']
             self.assertEqual(len(markup.inline_keyboard[0]),3)
+            self.assertEqual(markup.inline_keyboard[1][0].text, '← Назад')
+            self.assertEqual(markup.inline_keyboard[1][0].callback_data, 'menu:home')
+            self.assertEqual(markup.inline_keyboard[0][2].text, 'Аккомпанемент')
+            metadata_messages=[call.args[0] for call in message.answer.await_args_list
+                               if call.kwargs.get('parse_mode')=='HTML']
+            self.assertIn('<b>Артист:</b> Artist', metadata_messages[0])
+            status.delete.assert_awaited_once()
 
 class ModalFileTests(unittest.TestCase):
     def test_video_has_no_attachment_or_split_button(self):
@@ -109,3 +116,31 @@ class ModalFileTests(unittest.TestCase):
             self.assertEqual(list(Path(d).iterdir()),[])
             vocals,inst=unpack_stems(archive_bytes(['vocals.mp3','instrumental.mp3']),Path(d))
             self.assertTrue(vocals.is_file() and inst.is_file())
+
+
+class ModalPresentationTests(unittest.TestCase):
+    def test_metadata_escapes_values_and_omits_unknown_fields(self):
+        from media_bot.integrations.modal_vocals import result_details
+        body=result_details({'title':'Song <demo>','artist':'Artist & Co','album':'Album',
+                             'label':'Label','year':'2025'},'mfdmediabot')
+        self.assertIn('Song &lt;demo&gt;',body)
+        self.assertIn('Артист:</b> Artist &amp; Co',body)
+        self.assertIn('Альбом:</b> Album',body)
+        self.assertIn('Лейбл:</b> Label',body)
+        self.assertIn('Год выпуска:</b> 2025',body)
+        self.assertIn('https://t.me/mfdmediabot',body)
+        self.assertNotIn('Альбом:',result_details({'title':'Song'}))
+
+
+class ModalNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_back_opens_main_menu(self):
+        import media_bot.app as app
+        message=SimpleNamespace(chat=SimpleNamespace(type='private'),edit_text=AsyncMock())
+        query=SimpleNamespace(message=message,data='menu:home',
+                              from_user=SimpleNamespace(id=1),answer=AsyncMock())
+        storage=SimpleNamespace(settings=lambda _: {'language':'ru'})
+        with patch.object(app,'storage',storage,create=True),patch.object(app,'allowed',return_value=True):
+            await app.menu_callback(query)
+        keyboard=message.edit_text.await_args.kwargs['reply_markup']
+        self.assertIn('menu:files:all:0',[button.callback_data for row in keyboard.inline_keyboard for button in row])
+        query.answer.assert_awaited_once()

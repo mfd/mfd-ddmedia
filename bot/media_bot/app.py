@@ -72,7 +72,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.03.20"
+SCRIPT_VERSION = "2026.12.08.03.35"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -2986,7 +2986,7 @@ async def main() -> None:
         except Exception as exc:
             log.warning("Could not set bot commands: %s", type(exc).__name__)
     dp = Dispatcher()
-    dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR))
+    dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR, BOT_USERNAME))
     dp.include_router(router)
     required_tasks = [asyncio.create_task(worker(), name="download worker"),
                       asyncio.create_task(playlist_scheduler(), name="playlist scheduler"),
