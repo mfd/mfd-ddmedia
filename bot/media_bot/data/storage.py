@@ -493,4 +493,3 @@ class Storage:
         self.db.execute("DELETE FROM prompts WHERE owner_id=?", (owner_id,))
         self.db.commit()
         return row
-
