@@ -24,6 +24,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity, ReplyParameters
 
 from .i18n import tr
+from .integrations.modal_vocals import create_router as create_modal_vocal_router, cleanup_results as cleanup_modal_results
 from .web.links import public_path, start_server
 from .media.downloader import MediaError, estimated_size, is_portrait, normalize_media_url, offered_heights
 from .media.filenames import audio_filename
@@ -71,7 +72,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.03.00"
+SCRIPT_VERSION = "2026.12.08.03.20"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -726,10 +727,13 @@ def clip_format_buttons(job_id: str, info: dict, language: str) -> InlineKeyboar
     return keyboard(rows)
 
 
-def result_buttons(job_id: str, is_audio: bool) -> InlineKeyboardMarkup:
+def result_buttons(job_id: str, is_audio: bool, *, owner_only: bool = False) -> InlineKeyboardMarkup:
     if is_audio:
-        return keyboard([[ ("Скачать заново", f"again:{job_id}") ],
-                         [("Обрезать / сменить формат / битрейт", f"audioedit:{job_id}")]])
+        rows = [[("Скачать заново", f"again:{job_id}")],
+                [("Обрезать / сменить формат / битрейт", f"audioedit:{job_id}")]]
+        if owner_only:
+            rows.append([("🎛 Разделить на дорожки · тест", "vtest:open")])
+        return keyboard(rows)
     return keyboard([[ ("Скачать заново", f"again:{job_id}") ],
                      [("Извлечь аудио", f"audio:{job_id}") ],
                      [("Редактировать видео", f"videoedit:{job_id}")]])
@@ -1203,6 +1207,7 @@ def admin_buttons(language: str = "ru") -> InlineKeyboardMarkup:
         [(tr(language, "admin_user_list"), "adm:users:0")],
         [(tr(language, "admin_files"), "adm:files:0")],
         [(tr(language, "admin_yandex_button", status=yandex_status), "adm:yandex")],
+        [("🎛 Тест разделения аудио", "vtest:help")],
         [(tr(language, "admin_bug_reports"), "adm:bugs:active:0")],
         [(tr(language, "admin_clean"), "adm:clean")],
     ]
@@ -2593,7 +2598,8 @@ async def process_job(job_id: str) -> None:
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
                                        performer=tag_values["artist"][:64] or None,
                                        title=tag_values["title"][:64],
-                                       reply_markup=result_buttons(job_id, True), request_timeout=7200)
+                                       reply_markup=result_buttons(job_id, True, owner_only=(row["owner_id"] == OWNER_ID
+                                           and (row["requester_id"] or row["owner_id"]) == OWNER_ID)), request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
     else:
         video_info = await asyncio.to_thread(subprocess.run,
@@ -2967,6 +2973,7 @@ async def main() -> None:
                  BotCommand(command="dd", description="Скачать видео по ссылке"),
                  BotCommand(command="status", description="Состояние сервера и очереди"),
                  BotCommand(command="admin", description="Панель администратора"),
+                 BotCommand(command="vocaltest", description="Тест Modal: ответьте на аудио"),
                  BotCommand(command="help", description="Справка"),
                  BotCommand(command="cancel", description="Отменить текущую задачу")],
                 scope=BotCommandScopeChat(chat_id=OWNER_ID),
@@ -2979,6 +2986,7 @@ async def main() -> None:
         except Exception as exc:
             log.warning("Could not set bot commands: %s", type(exc).__name__)
     dp = Dispatcher()
+    dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR))
     dp.include_router(router)
     required_tasks = [asyncio.create_task(worker(), name="download worker"),
                       asyncio.create_task(playlist_scheduler(), name="playlist scheduler"),
@@ -2987,7 +2995,8 @@ async def main() -> None:
     optional_tasks = [asyncio.create_task(replace_old_links(), name="link refresh"),
                       asyncio.create_task(configure_commands(), name="bot commands"),
                       asyncio.create_task(error_log_cleaner(), name="error log cleaner"),
-                      asyncio.create_task(yandex_access_monitor(), name="Yandex Music access monitor")]
+                      asyncio.create_task(yandex_access_monitor(), name="Yandex Music access monitor"),
+                      asyncio.create_task(cleanup_modal_results(DATA_DIR), name="Modal results cleanup")]
     polling_task = asyncio.create_task(
         dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()),
         name="Telegram polling",

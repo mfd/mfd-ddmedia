@@ -1,0 +1,324 @@
+"""Owner-only /vocaltest: a short audio attachment -> two MP3 stems via Modal."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import secrets
+import shutil
+import time
+import logging
+import os
+import tempfile
+import zipfile
+from pathlib import Path
+
+import aiohttp
+from aiogram import Bot, F, Router
+from aiogram.filters import Command
+from aiogram.types import (CallbackQuery, FSInputFile, InputMediaAudio, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+
+from ..media.tags import write_audio_tags
+
+MAX_INPUT_BYTES = 20 * 1024**2
+MAX_ZIP_BYTES = 64 * 1024**2
+MAX_STEM_BYTES = 32 * 1024**2
+TEST_SECONDS = 60
+MAX_TRACK_SECONDS = 600
+RESULT_TTL = 7200
+AUDIO_EXTENSIONS = {'.mp3', '.m4a', '.wav', '.flac', '.ogg', '.opus', '.aac', '.aiff'}
+log = logging.getLogger(__name__)
+
+
+class VocalTestError(Exception):
+    """Safe user-facing error, without request headers or credentials."""
+
+
+async def prepare_excerpt(source: Path, target: Path, seconds: int = TEST_SECONDS) -> None:
+    process = await asyncio.create_subprocess_exec(
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source),
+        '-t', str(seconds), '-vn', '-threads', '1', '-ar', '44100', '-ac', '2',
+        '-c:a', 'libmp3lame', '-b:a', '320k', str(target),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        await asyncio.wait_for(process.wait(), timeout=90)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    if process.returncode or not target.exists() or target.stat().st_size == 0:
+        raise VocalTestError('Не удалось прочитать аудиофайл. Пришлите MP3, M4A, WAV или FLAC.')
+
+
+async def separate_excerpt(path: Path, url: str, token: str) -> bytes:
+    if not url.startswith('https://'):
+        raise VocalTestError('Для Modal требуется HTTPS-адрес в настройках сервера.')
+    timeout = aiohttp.ClientTimeout(total=360, connect=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        with path.open('rb') as audio:
+            form = aiohttp.FormData()
+            form.add_field('file', audio, filename='test.mp3', content_type='audio/mpeg')
+            async with session.post(url, data=form, headers={'Authorization': f'Bearer {token}'},
+                                    allow_redirects=False) as response:
+                if response.status != 200:
+                    raise VocalTestError(f'Modal вернул HTTP {response.status}. Проверьте настройки и журнал сервиса.')
+                output = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    if len(output) + len(chunk) > MAX_ZIP_BYTES:
+                        raise VocalTestError('Ответ Modal превысил лимит теста.')
+                    output.extend(chunk)
+                return bytes(output)
+
+
+def unpack_stems(payload: bytes, root: Path) -> tuple[Path, Path]:
+    """Extract only the two expected files, rejecting paths and oversized ZIP members."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = archive.infolist()
+            if len(members) != 2 or {item.filename for item in members} != {'vocals.mp3', 'instrumental.mp3'}:
+                raise VocalTestError('Modal не вернул две ожидаемые дорожки.')
+            for member in members:
+                if not 0 < member.file_size <= MAX_STEM_BYTES:
+                    raise VocalTestError('Размер дорожки Modal выходит за пределы теста.')
+                # Fixed names only; never extract an arbitrary ZIP path.
+                (root / member.filename).write_bytes(archive.read(member))
+    except (zipfile.BadZipFile, RuntimeError) as error:
+        raise VocalTestError('Modal вернул повреждённый архив.') from error
+    return root / 'vocals.mp3', root / 'instrumental.mp3'
+
+
+def prune_results(root: Path) -> None:
+    if not root.exists():
+        return
+    for path in root.glob('*.json'):
+        try:
+            expired = json.loads(path.read_text()).get('expires_at', 0) <= time.time()
+        except (OSError, ValueError):
+            expired = path.stat().st_mtime < time.time() - RESULT_TTL
+        if expired and len(path.stem) == 32 and all(c in '0123456789abcdef' for c in path.stem):
+            shutil.rmtree(root / path.stem, ignore_errors=True)
+            path.unlink(missing_ok=True)
+
+
+async def cleanup_results(data_dir: Path) -> None:
+    while True:
+        prune_results(data_dir / 'modal-tests')
+        await asyncio.sleep(300)
+
+
+def audio_attachment(message: Message | None):
+    if message is None or message.video or message.video_note:
+        return None
+    if message.audio:
+        return message.audio
+    item = message.document
+    if item and (Path(item.file_name or '').suffix.lower() in AUDIO_EXTENSIONS
+                 or (item.mime_type or '').startswith('audio/')):
+        return item
+    return None
+
+
+async def audio_duration(path: Path) -> int:
+    process = await asyncio.create_subprocess_exec(
+        'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), 30)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    try:
+        value = float(json.loads(output)['format']['duration'])
+        if value <= 0 or value != value:
+            raise ValueError
+        return round(value)
+    except (ValueError, KeyError, TypeError, OverflowError) as error:
+        raise VocalTestError('Не удалось определить длительность аудио.') from error
+
+
+def create_router(owner_id: int, data_dir: Path) -> Router:
+    router = Router(name='admin_modal_vocal_test')
+    lock = asyncio.Lock()
+    root = data_dir / 'modal-tests'
+
+    def allowed(message: Message, user_id: int | None) -> bool:
+        return bool(owner_id and user_id == owner_id and message.chat.type == 'private'
+                    and message.chat.id == owner_id)
+
+    def save(key: str, card: dict) -> None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = root / (key + '.json')
+        tmp = path.with_suffix('.tmp')
+        fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(card, stream, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    def load(key: str) -> dict:
+        if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+            raise VocalTestError('Карточка недоступна.')
+        try:
+            card = json.loads((root / (key + '.json')).read_text())
+        except (OSError, ValueError) as error:
+            raise VocalTestError('Карточка недоступна. Пришлите аудио заново.') from error
+        if card['expires_at'] <= time.time():
+            raise VocalTestError('Срок хранения дорожек истёк. Пришлите аудио заново.')
+        return card
+
+    def buttons(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows])
+
+    async def show_card(message: Message, actor_id: int | None = None) -> None:
+        if not allowed(message, actor_id or (message.from_user.id if message.from_user else None)):
+            return
+        source = message if audio_attachment(message) else message.reply_to_message
+        item = audio_attachment(source)
+        if not item:
+            await message.answer('Пришлите аудиофайл в этот чат или ответьте на аудио командой /vocaltest. '
+                                 'Разделение доступно только для аудио.')
+            return
+        if not item.file_size or not 0 < item.file_size <= MAX_INPUT_BYTES:
+            await message.answer('Для теста пришлите непустое аудио до 20 МБ.')
+            return
+        if not os.environ.get('MODAL_VOCAL_URL') or not os.environ.get('MODAL_VOCAL_TOKEN'):
+            await message.answer('Modal не настроен: нужны MODAL_VOCAL_URL и MODAL_VOCAL_TOKEN.')
+            return
+        prune_results(root)
+        key = secrets.token_hex(16)
+        title = str(getattr(item, 'title', None) or Path(item.file_name or 'Трек').stem)[:100]
+        artist = str(getattr(item, 'performer', None) or '')[:100]
+        card = {'file_id': item.file_id, 'suffix': Path(item.file_name or '').suffix.lower(),
+                'title': title, 'artist': artist, 'expires_at': time.time() + RESULT_TTL,
+                'thumbnail': getattr(getattr(item, 'thumbnail', None), 'file_id', None)}
+        save(key, card)
+        body = f'🎵 {title}\n' + (f'Исполнитель: {artist}\n' if artist else '')
+        duration = getattr(item, 'duration', None)
+        if duration:
+            body += f'Длительность: {duration // 60:02d}:{duration % 60:02d}\n'
+        body += '\nРазделение: 2 дорожки — вокал и инструментал\nФормат: MP3 · 320 kbps\nОбработка: Modal GPU'
+        await message.answer(body, reply_markup=buttons([
+            [('🧪 Тест · первые 60 сек', f'vtest:preview:{key}')],
+            [('🎛 Разделить весь трек', f'vtest:full:{key}')],
+        ]))
+
+    @router.message(Command('vocaltest'))
+    async def command(message: Message) -> None:
+        await show_card(message)
+
+    # Plain audio uploads also open the card, but video never matches this filter.
+    @router.message(lambda message: audio_attachment(message) is not None)
+    async def uploaded_audio(message: Message) -> None:
+        await show_card(message)
+
+    @router.callback_query(F.data.startswith('vtest:'))
+    async def callback(query: CallbackQuery, bot: Bot) -> None:
+        if not query.message or not allowed(query.message, query.from_user.id):
+            await query.answer('Доступно только администратору.', show_alert=True)
+            return
+        if query.data == 'vtest:open':
+            await query.answer()
+            await show_card(query.message, query.from_user.id)
+            return
+        if query.data == 'vtest:help':
+            await query.answer()
+            await query.message.answer('Отправьте аудио в этот чат или ответьте на готовый аудиотрек '
+                                       'командой /vocaltest. Появится карточка разделения.')
+            return
+        parts = (query.data or '').split(':')
+        if len(parts) != 3:
+            await query.answer('Неверная кнопка', show_alert=True)
+            return
+        _, action, key = parts
+        try:
+            card = load(key)
+        except VocalTestError as error:
+            await query.answer(str(error), show_alert=True)
+            return
+        if action in {'original', 'vocals', 'instrumental'}:
+            path = root / key / (action + '.mp3')
+            if not path.is_file():
+                await query.answer('Файл больше не хранится на сервере.', show_alert=True)
+                return
+            await query.answer()
+            await query.message.answer_document(FSInputFile(path, filename=f'{card["title"][:80]} - {action}.mp3'))
+            return
+        if action not in {'preview', 'full'}:
+            await query.answer('Неверная кнопка', show_alert=True)
+            return
+        await query.answer()
+        if lock.locked():
+            await query.message.answer('Разделение уже выполняется. Дождитесь результата.')
+            return
+        async with lock:
+            status = await query.message.answer('Готовлю аудио для Modal…')
+            started = time.monotonic()
+            try:
+                with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
+                    temp = Path(directory)
+                    suffix = card['suffix'] if card['suffix'] in AUDIO_EXTENSIONS else '.mp3'
+                    source = temp / ('input' + suffix)
+                    await bot.download(card['file_id'], destination=source, timeout=120)
+                    if not 0 < source.stat().st_size <= MAX_INPUT_BYTES:
+                        raise VocalTestError('Аудиофайл пустой или превышает 20 МБ.')
+                    duration = await audio_duration(source)
+                    if action == 'full' and duration > MAX_TRACK_SECONDS:
+                        raise VocalTestError('Для админ-теста весь трек должен быть не длиннее 10 минут. '
+                                             'Выберите тест первых 60 секунд.')
+                    clip = temp / 'original.mp3'
+                    seconds = TEST_SECONDS if action == 'preview' else MAX_TRACK_SECONDS
+                    await prepare_excerpt(source, clip, seconds)
+                    duration = await audio_duration(clip)
+                    await status.edit_text('Modal разделяет трек. Холодный запуск может занять несколько минут…')
+                    payload = await separate_excerpt(clip, os.environ['MODAL_VOCAL_URL'], os.environ['MODAL_VOCAL_TOKEN'])
+                    vocals, instrumental = unpack_stems(payload, temp)
+                    # Persist only finished files for download buttons; incoming files are temporary.
+                    result = root / key
+                    result.mkdir(mode=0o700, exist_ok=True)
+                    names = [('original', clip, 'Оригинал'), ('vocals', vocals, 'Вокал'),
+                             ('instrumental', instrumental, 'Инструментал')]
+                    media = []
+                    cover = None
+                    if card.get('thumbnail'):
+                        try:
+                            candidate = temp / 'cover.jpg'
+                            await bot.download(card['thumbnail'], destination=candidate, timeout=15)
+                            if candidate.stat().st_size < 200_000:
+                                cover = candidate
+                        except Exception:
+                            pass
+                    for name, path, label in names:
+                        track_title = f'{card["title"]} [{label}]'
+                        write_audio_tags(path, {'track': track_title, 'artist': card['artist']}, track_title)
+                        target = result / (name + '.mp3')
+                        shutil.copyfile(path, target)
+                        target.chmod(0o600)
+                        media.append(InputMediaAudio(
+                            media=FSInputFile(target), title=track_title[:64],
+                            performer=card['artist'] or None, duration=duration,
+                            thumbnail=FSInputFile(cover) if cover else None))
+                    await bot.send_media_group(query.message.chat.id, media=media, request_timeout=180)
+                    card['expires_at'] = time.time() + RESULT_TTL
+                    save(key, card)
+                    await query.message.answer(
+                        f'Готово: {card["title"]}\n2 дорожки · MP3 320k · {duration // 60:02d}:{duration % 60:02d}\n'
+                        f'Подготовка и разделение: {time.monotonic() - started:.0f} сек\n'
+                        'Скачать файлом (хранятся 2 часа):',
+                        reply_markup=buttons([[
+                            ('Оригинал', f'vtest:original:{key}'), ('Вокал', f'vtest:vocals:{key}'),
+                            ('Инструментал', f'vtest:instrumental:{key}')]]))
+                    await status.edit_text('Готово. Оригинал, вокал и инструментал отправлены выше.')
+            except VocalTestError as error:
+                await status.edit_text(str(error))
+            except asyncio.TimeoutError:
+                await status.edit_text('Modal не успел ответить. Попробуйте тест первых 60 секунд.')
+            except Exception as error:
+                log.error('Admin Modal test failed: %s', type(error).__name__)
+                await status.edit_text('Не удалось выполнить тест Modal. Проверьте журнал сервера.')
+
+    return router

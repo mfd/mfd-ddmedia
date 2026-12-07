@@ -1,0 +1,111 @@
+"""Access and archive boundaries for the private Modal integration."""
+import asyncio
+import io
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from media_bot.integrations.modal_vocals import create_router, audio_attachment, unpack_stems, VocalTestError
+from media_bot.app import result_buttons
+
+
+def archive_bytes(names):
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, 'w') as archive:
+        for name in names:
+            archive.writestr(name, b'fixture audio')
+    return payload.getvalue()
+
+
+class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_owner_and_groups_cannot_create_card(self):
+        with tempfile.TemporaryDirectory() as d:
+            router = create_router(1, Path(d))
+            handler = router.message.handlers[0].callback
+            for user,chat_type,chat_id in [(2,'private',2),(1,'group',-1)]:
+                message=SimpleNamespace(from_user=SimpleNamespace(id=user),
+                                        chat=SimpleNamespace(type=chat_type,id=chat_id),answer=AsyncMock())
+                await handler(message)
+                message.answer.assert_not_awaited()
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    async def test_audio_card_waits_for_explicit_choice(self):
+        with tempfile.TemporaryDirectory() as d:
+            router = create_router(1, Path(d))
+            handler = router.message.handlers[0].callback
+            audio=SimpleNamespace(file_id='fixture',file_name='test.mp3',file_size=10,
+                                  title='Track',performer='Artist',duration=90,thumbnail=None)
+            message=SimpleNamespace(from_user=SimpleNamespace(id=1),chat=SimpleNamespace(type='private',id=1),
+                                    audio=audio,document=None,video=None,video_note=None,answer=AsyncMock())
+            with patch.dict('os.environ',{'MODAL_VOCAL_URL':'https://example.com','MODAL_VOCAL_TOKEN':'fixture'}):
+                await handler(message)
+            markup=message.answer.await_args.kwargs['reply_markup']
+            choices=[button.callback_data for row in markup.inline_keyboard for button in row]
+            self.assertEqual(len(choices),2)
+            self.assertTrue(any(value.startswith('vtest:full:') for value in choices))
+            self.assertTrue(any(value.startswith('vtest:preview:') for value in choices))
+
+    async def test_callback_rejects_non_owner(self):
+        with tempfile.TemporaryDirectory() as d:
+            router = create_router(1, Path(d))
+            handler=router.callback_query.handlers[0].callback
+            query=SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(type='private',id=2)),
+                                  from_user=SimpleNamespace(id=2),answer=AsyncMock(),data='vtest:open')
+            await handler(query, SimpleNamespace())
+            self.assertTrue(query.answer.await_args.kwargs['show_alert'])
+
+
+    async def test_result_is_three_audio_players_and_download_buttons(self):
+        import json
+        from media_bot.integrations import modal_vocals as module
+        with tempfile.TemporaryDirectory() as d:
+            data=Path(d)
+            router=create_router(1,data)
+            key='a'*32
+            root=data/'modal-tests';root.mkdir()
+            (root/(key+'.json')).write_text(json.dumps({
+                'file_id':'fixture','suffix':'.mp3','title':'Song','artist':'Artist',
+                'expires_at':9999999999,'thumbnail':None}))
+            status=SimpleNamespace(edit_text=AsyncMock())
+            message=SimpleNamespace(chat=SimpleNamespace(type='private',id=1),
+                                    answer=AsyncMock(return_value=status))
+            query=SimpleNamespace(message=message,from_user=SimpleNamespace(id=1),
+                                  answer=AsyncMock(),data='vtest:preview:'+key)
+            async def download(_id,destination,**kwargs):
+                destination.write_bytes(b'input')
+            async def prepare(_source,target,seconds):
+                target.write_bytes(b'original')
+            bot=SimpleNamespace(download=AsyncMock(side_effect=download),send_media_group=AsyncMock())
+            with patch.dict('os.environ',{'MODAL_VOCAL_URL':'https://example.com','MODAL_VOCAL_TOKEN':'fixture'}), \
+                 patch.object(module,'audio_duration',new=AsyncMock(return_value=60)), \
+                 patch.object(module,'prepare_excerpt',new=AsyncMock(side_effect=prepare)), \
+                 patch.object(module,'separate_excerpt',new=AsyncMock(return_value=archive_bytes(['vocals.mp3','instrumental.mp3']))), \
+                 patch.object(module,'write_audio_tags'):
+                await router.callback_query.handlers[0].callback(query,bot)
+            media=bot.send_media_group.await_args.kwargs['media']
+            self.assertEqual(len(media),3)
+            self.assertTrue(all(item.performer=='Artist' for item in media))
+            self.assertTrue(all((root/key/name).is_file() for name in ['original.mp3','vocals.mp3','instrumental.mp3']))
+            markup=message.answer.await_args.kwargs['reply_markup']
+            self.assertEqual(len(markup.inline_keyboard[0]),3)
+
+class ModalFileTests(unittest.TestCase):
+    def test_video_has_no_attachment_or_split_button(self):
+        self.assertIsNone(audio_attachment(SimpleNamespace(video=object(),video_note=None,audio=None,document=None)))
+        keyboard=result_buttons('fixture',False,owner_only=True)
+        self.assertFalse(any(button.callback_data.startswith('vtest:') for row in keyboard.inline_keyboard for button in row))
+        keyboard=result_buttons('fixture',True)
+        self.assertFalse(any(button.callback_data.startswith('vtest:') for row in keyboard.inline_keyboard for button in row))
+        keyboard=result_buttons('fixture',True,owner_only=True)
+        self.assertTrue(any(button.callback_data=='vtest:open' for row in keyboard.inline_keyboard for button in row))
+
+    def test_zip_paths_are_not_extracted(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(VocalTestError):
+                unpack_stems(archive_bytes(['../vocals.mp3','instrumental.mp3']),Path(d))
+            self.assertEqual(list(Path(d).iterdir()),[])
+            vocals,inst=unpack_stems(archive_bytes(['vocals.mp3','instrumental.mp3']),Path(d))
+            self.assertTrue(vocals.is_file() and inst.is_file())
