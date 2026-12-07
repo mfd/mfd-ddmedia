@@ -130,3 +130,15 @@ Modal может создать дополнительные контейнер�
 Документация: [Modal Web Functions](https://modal.com/docs/guide/webhooks),
 [lifecycle hooks](https://modal.com/docs/guide/lifecycle-functions),
 [audio-separator](https://github.com/nomadkaraoke/python-audio-separator).
+
+## Подтверждённая проверка
+
+8 декабря 2026 года выполнен деплой с VPS в workspace `adobaspam2`:
+`https://adobaspam2--mfd-ddmedia-vocal-remover-vocalremover-separate.us-east.modal.run`.
+В HTTP-запросе отправлен 12-секундный фрагмент [архивной записи Caruso](https://commons.wikimedia.org/wiki/File:La_Donna_E_Mobile_Rigoletto.ogg).
+Получен HTTP 200 и ZIP с двумя разными, успешно декодируемыми MP3-файлами
+`vocals.mp3` / `instrumental.mp3`, 320000 бит/с, длительность 12.04 секунды.
+Первый запрос занял около 30 секунд. Проверены также 401 при неверном токене
+и 400 при пустом файле. Это проверка работоспособности; качество изоляции вокала
+зависит от конкретного исходника. Явно установлен `audioread`, который требуется
+внутри audio-separator, но больше не приходит транзитивно с новыми librosa.

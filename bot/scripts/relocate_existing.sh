@@ -58,12 +58,16 @@ for old,new in LEGACY.items():
         continue
     src=home/old; dst=root/new
     if not src.exists(): continue
+    if old=='.config/media-bot/tls':
+        # The parent can belong to root even when the certificate files are
+        # readable. Copy now; remove the legacy directory with sudo only after
+        # the new services are verified.
+        shutil.copytree(src,dst,dirs_exist_ok=True)
+        (dst/'privkey.pem').chmod(0o600)
+        continue
     dst.parent.mkdir(parents=True,exist_ok=True)
     if dst.exists():
         if any(dst.iterdir()):
-            if old=='media-bot-deploy':
-                for child in src.iterdir(): shutil.move(str(child),str(dst/child.name))
-                src.rmdir(); continue
             raise RuntimeError(f'Destination not empty: {dst}')
         dst.rmdir()
     shutil.move(str(src),str(dst))

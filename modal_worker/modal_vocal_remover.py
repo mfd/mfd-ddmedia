@@ -26,6 +26,9 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg")
     .pip_install("audio-separator[gpu]", "fastapi[standard]", "python-multipart")
+    # audio-separator imports audioread directly, but newer librosa releases
+    # no longer install it transitively.
+    .pip_install("audioread")
     .run_commands(
         "mkdir -p /models",
         f"audio-separator --model_filename {MODEL_NAME} "

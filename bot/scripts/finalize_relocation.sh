@@ -8,6 +8,20 @@ for service in media-bot.service telegram-bot-api.service; do
 done
 test -f "$root/data/jobs.sqlite3"
 test -f "$root/secrets.env"
+# TLS was copied because its old parent may be root-owned. Check byte-for-byte
+# equality before removing the old key/certificate copy.
+if test -d "$HOME/.config/media-bot/tls"; then
+  for file in "$HOME/.config/media-bot/tls/"*; do
+    test -f "$file" || continue
+    cmp -s "$file" "$root/config/tls/$(basename "$file")"
+  done
+  for file in "$HOME/.config/media-bot/tls/"*; do
+    test -f "$file" || continue
+    rm -f "$file"
+  done
+  # An empty directory under a root-owned parent can remain; it holds no keys.
+  rmdir "$HOME/.config/media-bot/tls" 2>/dev/null || true
+fi
 # Keep a single credentials file; old systemd paths are no longer in use.
 rm -f "$HOME/.config/youtube-bot/secrets.env"
 rm -rf "$HOME/media-bot-app" "$HOME/media-bot-venv" "$root/deploy/relocation-backup"
