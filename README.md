@@ -1,19 +1,24 @@
-# MFD Media Downloader Bot
+# MFD.ddmedia
 
-A personal Telegram bot for downloading public media links. 
+Telegram-бот для скачивания и обработки публичных видео и аудио.
 
-It shows available video and audio formats, estimated sizes and a preview, then queues the chosen file and reports its progress. 
+```text
+mfd-ddmedia/
+├── bot/                 # исходный код бота
+├── modal_worker/        # GPU-разделение vocals/instrumental на Modal
+├── specs/               # спецификации и инструкции
+├── config.example.env   # шаблон настроек без секретов
+├── secrets.env          # единственный файл ключей на сервере, права 600
+├── data/                # SQLite, медиа, багрепорты, журналы
+├── venv/                # Python бота, пересоздаётся при переезде
+├── modal-venv/          # CLI Modal, пересоздаётся при переезде
+├── deploy/              # временные файлы обновлений
+├── config/tls/          # сертификат и приватный TLS-ключ
+└── telegram-api/{bin,data,root,tmp}/
+```
 
-Completed files can be sent in Telegram or opened through a temporary server link.
+[Первая установка](specs/INSTALLATION.md) · [Переезд и объединение каталогов](specs/MIGRATION.md) · [Обновление](specs/DEPLOYMENT.md) · [Modal](modal_worker/README.md).
 
-The bot supports links handled by `yt-dlp`, including many YouTube, Instagram, TikTok, VK and Facebook posts. Actual availability depends on the source and the permissions for each post. It can prepare H.264/AAC video for Apple devices, extract audio as M4A or MP3, and work in private chats and enabled groups. In groups, members use `/dd` followed by a link.
-
-Add a time range after a link to download a clip immediately, for example `https://www.youtube.com/watch?v=Hq4BDqiwETE 0:35-1:11`. Video services use 360p or lower; Yandex Music, SoundCloud and Mixcloud use MP3 at the highest available bitrate. Clips are limited to 10 minutes. In groups, prefix the link with `/dd`.
-
-The interface offers English and Russian. Users can revisit their downloads in **My Files** and change download, compatibility and caption settings. The owner has an admin panel for service health, storage, history, the changelog and Bug Reports. A screenshot captioned `#bugreport` is saved as a numbered private ticket; see [BUGREPORTS.md](BUGREPORTS.md). Downloads and conversions are processed one at a time to fit a small server.
-
-See [INSTALLATION.md](INSTALLATION.md) for setup, configuration, hosting and local Telegram Bot API instructions. Server migration is covered in [docs/MIGRATION.md](docs/MIGRATION.md).
-
-See [CHANGELOG.txt](CHANGELOG.txt) for release history. The owner can open the newest entry from the button on each successful deployment notice.
-
-For a current project snapshot and outstanding work, see [PROJECT_STATE.md](PROJECT_STATE.md) and [BACKLOG_TASKS.md](BACKLOG_TASKS.md). Bug Report storage and agent access are described in [BUGREPORTS.md](BUGREPORTS.md).
+Команды выполняются из корня репозитория. Пользователь сервера может называться
+как угодно; скрипты определяют его домашний каталог автоматически. Runtime-файлы,
+ключи и виртуальные окружения исключены из Git и архива деплоя.

@@ -1,6 +1,15 @@
+.DS_Store
 .env
 secrets.env
+**/.env
+**/secrets.env
 .venv/
+venv/
+.venvs/
 __pycache__/
+*.pyc
 data/
-.DS_Store
+deploy/
+telegram-api/
+config/tls/
+bot/tree.txt

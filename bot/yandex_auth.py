@@ -7,7 +7,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-ENV_FILE = Path(__file__).resolve().parent / "secrets.env"
+ENV_FILE = Path(os.environ.get("BOT_ENV_FILE", str(Path(__file__).resolve().parent.parent / "secrets.env")))
 
 
 def ensure_env_file(path: Path) -> None:

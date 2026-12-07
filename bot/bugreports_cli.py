@@ -14,7 +14,7 @@ def default_root() -> Path:
     configured = os.environ.get("BUG_REPORTS_DIR")
     if configured:
         return Path(configured)
-    return Path(os.environ.get("DATA_DIR", "/home/aiagent/media-bot-data")) / "bugreports"
+    return Path(os.environ.get("DATA_DIR", str(Path(__file__).resolve().parent.parent / "data"))) / "bugreports"
 
 
 def main() -> None:
