@@ -319,7 +319,34 @@ def format_selector(selection: str) -> str:
     raise MediaError("Неверный формат.")
 
 
-def limit_video_dimension(path: Path, maximum: int) -> Path:
+def convert_video(path: Path, args: list[str], progress) -> None:
+    if progress is None:
+        subprocess.run(args, capture_output=True, timeout=14400, check=True)
+        return
+    progress(0, None)
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, timeout=30)
+    try:
+        total = max(1, int(float(probe.stdout.strip()) * 1_000_000))
+    except (ValueError, OverflowError):
+        total = None
+    progress(0, total)
+    # The download worker supervises the entire FFmpeg process group.
+    with subprocess.Popen([*args[:1], "-progress", "pipe:1", *args[1:]],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            key, _, value = line.strip().partition("=")
+            if key == "out_time_us" and value.lstrip("-").isdigit():
+                amount = max(0, int(value))
+                progress(min(amount, (total * 99) // 100) if total else amount, total)
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, args)
+
+
+def limit_video_dimension(path: Path, maximum: int, conversion_progress=None) -> Path:
     """Downscale a downloaded video when the source has no small format."""
     if maximum != 360:
         raise MediaError("Неверное разрешение фрагмента.")
@@ -336,13 +363,13 @@ def limit_video_dimension(path: Path, maximum: int) -> Path:
     target = path.with_name("scaled.mp4")
     scale = f"scale=360:-2" if height > width else "scale=-2:360"
     try:
-        subprocess.run(
+        convert_video(path,
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
              "-threads", "1", "-filter_threads", "1", "-vf", scale,
              "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
              "-movflags", "+faststart", str(target)],
-            capture_output=True, timeout=14400, check=True)
+            conversion_progress)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         target.unlink(missing_ok=True)
         raise MediaError("Не удалось уменьшить видео до 360p.") from exc
@@ -358,7 +385,8 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
                    apple_compatible: bool = True,
                    clip_range: tuple[int, int] | None = None,
                    mp3_quality: int = 192,
-                   max_video_dimension: int | None = None) -> Path:
+                   max_video_dimension: int | None = None,
+                   conversion_progress: Callable[[int, int | None], None] | None = None) -> Path:
     job_dir.mkdir(parents=True, exist_ok=True)
     if yandex_music.is_yandex_music_url(url):
         try:
@@ -435,7 +463,7 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
         raise MediaError("Файл не появился после скачивания.")
     final = max(candidates, key=lambda p: p.stat().st_size)
     if selection.startswith("video:") and max_video_dimension is not None:
-        final = limit_video_dimension(final, max_video_dimension)
+        final = limit_video_dimension(final, max_video_dimension, conversion_progress)
     if selection.startswith("video:") and apple_compatible:
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt",
@@ -448,11 +476,11 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
                 or video.get("pix_fmt") != "yuv420p" or (audio and audio.get("codec_name") != "aac")):
             compatible = job_dir / "compatible.mp4"
             try:
-                subprocess.run(
+                convert_video(final,
                     ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(final),
                      "-threads", "1", "-filter_threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p",
                      "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(compatible)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=14400, check=True)
+                    conversion_progress)
                 final.unlink()
                 final = job_dir / "media.mp4"
                 compatible.rename(final)

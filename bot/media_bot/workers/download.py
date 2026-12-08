@@ -54,11 +54,14 @@ def main() -> None:
             last_progress = now
             emit("progress", downloaded=amount, total=total)
 
+    def conversion(amount: int, total: int | None) -> None:
+        emit("conversion", processed=amount, total=total)
+
     try:
         result = download_media(url, selection, Path(directory), int(max_file),
                                 int(min_free), int(max_temp), progress, lambda: False,
                                 apple_compatible == "1", clip_range, mp3_quality,
-                                max_video_dimension)
+                                max_video_dimension, conversion_progress=conversion)
     except MediaError as exc:
         print(f"MediaError: {exc}", file=sys.stderr, flush=True)
         emit("error", message=str(exc)[:250], diagnostic=error_detail(exc))

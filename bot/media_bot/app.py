@@ -75,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.70"
+SCRIPT_VERSION = "2026.12.08.11.80"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -2525,6 +2525,14 @@ async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
                         f"{row['title']}\n\n{selected_format(row, language)}\n"
                         f"{tr(language, 'download_stage')}\n{progress_bar(amount, total)}\n{detail}",
                     )
+                elif event.get("type") == "conversion":
+                    state = progress_state[job_id]
+                    first = state["stage"] != "conversion"
+                    if first:
+                        state.update(stage="conversion", started=time.monotonic())
+                        storage.update(job_id, status="processing")
+                    state.update(converted=event["processed"], total=event["total"])
+                    await change_status(job_id, conversion_status(row, state), force=first)
                 elif event.get("type") == "error":
                     raise MediaError(str(event.get("message") or "Не удалось обработать файл.")[:250],
                                      diagnostic=str(event.get("diagnostic") or ""))
@@ -2691,6 +2699,16 @@ async def process_job(job_id: str) -> None:
             await change_status(job_id, "Готово. Файл отправлен в Telegram.", force=True)
 
 
+def conversion_status(row, state: dict) -> str:
+    language = job_language(row)
+    label = "Конвертирую видео" if language == "ru" else "Converting video"
+    total = state["total"]
+    elapsed = int(time.monotonic() - state["started"])
+    bar = f"\n{progress_bar(state['converted'], total)}" if total else ""
+    timer = tr(language, "elapsed", time=f"{elapsed // 60}:{elapsed % 60:02d}")
+    return f"{selected_format(row, language)}\n{label}{bar}\n{timer}"
+
+
 async def status_heartbeat(job_id: str) -> None:
     while True:
         await asyncio.sleep(8)
@@ -2710,6 +2728,8 @@ async def status_heartbeat(job_id: str) -> None:
             text = (f"{row['title']}\n\n{selected_format(row, language)}\n"
                     f"{tr(language, 'download_stage')}\n{progress_bar(amount, total)}\n"
                     f"{detail}\n{tr(language, 'elapsed', time=f'{elapsed // 60}:{elapsed % 60:02d}')}")
+        elif stage == "conversion":
+            text = conversion_status(row, state)
         elif stage == "processing":
             text = (f"{row['title']}\n\n{tr(job_language(row), 'processing_audio')}\n"
                     f"{tr(job_language(row), 'elapsed', time=f'{elapsed // 60}:{elapsed % 60:02d}')}")
