@@ -75,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.94"
+SCRIPT_VERSION = "2026.12.08.11.95"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -2632,7 +2632,7 @@ async def process_job(job_id: str) -> None:
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
                                        performer=tag_values["artist"][:64] or None,
                                        title=tag_values["title"][:64],
-                                       reply_markup=result_buttons(job_id, True),
+                                       reply_markup=result_buttons(job_id, True, owner_only=owner_audio),
                                        request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
     else:
@@ -2684,18 +2684,6 @@ async def process_job(job_id: str) -> None:
     uploaded = int(time.time())
     storage.update(job_id, status="sent", file_id=file_id, result_message_id=message.message_id,
                    uploaded_at=uploaded, delete_after=uploaded + LINK_TTL)
-    if is_audio and owner_audio:
-        try:
-            await message.answer(
-                "Что сделать с аудио?",
-                reply_parameters=ReplyParameters(message_id=message.message_id),
-                reply_markup=keyboard([
-                    [("Караоке (голос+инструментал)", "vtest:open")],
-                    [("Распознать текст", "a2t:open")],
-                ]),
-            )
-        except Exception as exc:
-            log.warning("Could not send audio actions: %s", type(exc).__name__)
     try:
         source_request_id = json.loads(row["metadata"]).get("_source_request_message_id")
         if row["owner_id"] < 0 and isinstance(source_request_id, int):
