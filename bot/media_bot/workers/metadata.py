@@ -14,17 +14,17 @@ from ..media.downloader import MediaError, extract_metadata
 from ..media.yandex_music import fallback_search_url
 from .network_guard import install_public_network_guard
 from .protocol import protocol_stream
+from ..ops.user_errors import safe_error_detail
 
 
 def _safe_diagnostic(value: str) -> str:
     """Return a bounded diagnostic without signed URLs, query strings or credentials."""
-    value = re.sub(r"https?://[^\s\])}]+", "[url]", value)
-    value = re.sub(r"(?i)\b(token|auth|key|signature|sign)=([^\s&]+)", r"\1=[redacted]", value)
-    return value[:500]
+    return safe_error_detail(value, limit=1200)
 
 
 def _diagnostic(exc: Exception) -> str:
-    return _safe_diagnostic(f"{type(exc).__name__}: {exc}")
+    cause = exc.__cause__ or exc
+    return _safe_diagnostic(f"{type(cause).__name__}: {cause}")
 
 
 def _yandex_access_status(exc: Exception) -> str | None:

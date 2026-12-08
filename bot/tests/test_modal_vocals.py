@@ -46,7 +46,7 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
             choices=[button.callback_data for row in markup.inline_keyboard for button in row]
             self.assertEqual(len(choices),2)
             self.assertTrue(any(value.startswith('vtest:full:') for value in choices))
-            self.assertTrue(any(value.startswith('vtest:preview:') for value in choices))
+            self.assertTrue(any(value.startswith('a2t:source:') for value in choices))
 
     async def test_callback_rejects_non_owner(self):
         with tempfile.TemporaryDirectory() as d:
@@ -56,6 +56,22 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
                                   from_user=SimpleNamespace(id=2),answer=AsyncMock(),data='vtest:open')
             await handler(query, SimpleNamespace())
             self.assertTrue(query.answer.await_args.kwargs['show_alert'])
+
+
+    async def test_stage_timer_does_not_repeat_model_request(self):
+        from media_bot.integrations import modal_vocals as module
+        status=SimpleNamespace(edit_text=AsyncMock())
+        async def inference(*args):
+            await asyncio.sleep(.025)
+            return b'zip'
+        with patch.object(module, 'separate_excerpt', AsyncMock(side_effect=inference)) as request:
+            result=await module.separate_with_status(Path('unused'), 'https://test.modal.run', 'fixture',
+                                                     status, 180, refresh_seconds=.005)
+        self.assertEqual(result,b'zip')
+        request.assert_awaited_once()
+        self.assertGreater(status.edit_text.await_count,1)
+        self.assertIn('BS-RoFormer',status.edit_text.await_args.args[0])
+        self.assertIn('Прошло:',status.edit_text.await_args.args[0])
 
 
     async def test_result_is_three_audio_players_and_download_buttons(self):
@@ -87,13 +103,14 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
                 await router.callback_query.handlers[0].callback(query,bot)
             media=bot.send_media_group.await_args.kwargs['media']
             self.assertEqual(len(media),3)
+            self.assertEqual([item.title for item in media], ['[orig]- Song', '[vocal]- Song', '[inst]- Song'])
             self.assertTrue(all(item.performer=='Artist' for item in media))
             self.assertTrue(all((root/key/name).is_file() for name in ['original.mp3','vocals.mp3','instrumental.mp3']))
             markup=message.answer.await_args.kwargs['reply_markup']
             self.assertEqual(len(markup.inline_keyboard[0]),3)
             self.assertEqual(markup.inline_keyboard[1][0].text, '← Назад')
             self.assertEqual(markup.inline_keyboard[1][0].callback_data, 'menu:home')
-            self.assertEqual(markup.inline_keyboard[0][2].text, 'Аккомпанемент')
+            self.assertEqual(markup.inline_keyboard[0][2].text, 'Инструментал')
             metadata_messages=[call.args[0] for call in message.answer.await_args_list
                                if call.kwargs.get('parse_mode')=='HTML']
             self.assertIn('<b>Артист:</b> Artist', metadata_messages[0])
@@ -108,6 +125,9 @@ class ModalFileTests(unittest.TestCase):
         self.assertFalse(any(button.callback_data.startswith('vtest:') for row in keyboard.inline_keyboard for button in row))
         keyboard=result_buttons('fixture',True,owner_only=True)
         self.assertTrue(any(button.callback_data=='vtest:open' for row in keyboard.inline_keyboard for button in row))
+        labels=[button.text for row in keyboard.inline_keyboard for button in row]
+        self.assertIn('Караоке (голос+инструментал)',labels)
+        self.assertIn('Распознать текст',labels)
 
     def test_zip_paths_are_not_extracted(self):
         with tempfile.TemporaryDirectory() as d:

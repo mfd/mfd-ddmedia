@@ -15,7 +15,6 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-import aiohttp
 import mutagen
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -23,6 +22,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InputMediaAudio, InlineKe
                            InlineKeyboardMarkup, Message)
 
 from ..media.tags import write_audio_tags
+from .modal_http import upload_audio, ModalRequestError
 
 MAX_INPUT_BYTES = 20 * 1024**2
 MAX_ZIP_BYTES = 64 * 1024**2
@@ -30,6 +30,7 @@ MAX_STEM_BYTES = 32 * 1024**2
 TEST_SECONDS = 60
 MAX_TRACK_SECONDS = 600
 RESULT_TTL = 7200
+STEM_PREFIXES = {'original': '[orig]-', 'vocals': '[vocal]-', 'instrumental': '[inst]-'}
 AUDIO_EXTENSIONS = {'.mp3', '.m4a', '.wav', '.flac', '.ogg', '.opus', '.aac', '.aiff'}
 log = logging.getLogger(__name__)
 
@@ -57,23 +58,44 @@ async def prepare_excerpt(source: Path, target: Path, seconds: int = TEST_SECOND
 
 
 async def separate_excerpt(path: Path, url: str, token: str) -> bytes:
-    if not url.startswith('https://'):
-        raise VocalTestError('Для Modal требуется HTTPS-адрес в настройках сервера.')
-    timeout = aiohttp.ClientTimeout(total=360, connect=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        with path.open('rb') as audio:
-            form = aiohttp.FormData()
-            form.add_field('file', audio, filename='test.mp3', content_type='audio/mpeg')
-            async with session.post(url, data=form, headers={'Authorization': f'Bearer {token}'},
-                                    allow_redirects=False) as response:
-                if response.status != 200:
-                    raise VocalTestError(f'Modal вернул HTTP {response.status}. Проверьте настройки и журнал сервиса.')
-                output = bytearray()
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    if len(output) + len(chunk) > MAX_ZIP_BYTES:
-                        raise VocalTestError('Ответ Modal превысил лимит теста.')
-                    output.extend(chunk)
-                return bytes(output)
+    try:
+        return await upload_audio(path, url, token, max_bytes=MAX_ZIP_BYTES)
+    except ModalRequestError as error:
+        raise VocalTestError(str(error)) from error
+
+
+def separation_estimate(seconds: int) -> str:
+    """Broad estimate based on observed L4 runs, not measured percent progress."""
+    lower = max(1, (seconds * 8 // 10 + 59) // 60)
+    upper = max(lower, (seconds * 15 // 10 + 30 + 59) // 60)
+    return f'{lower}–{upper} мин' if lower != upper else f'около {lower} мин'
+
+
+async def separate_with_status(path: Path, url: str, token: str, status,
+                               duration: int, refresh_seconds: float = 8) -> bytes:
+    started = time.monotonic()
+    def message() -> str:
+        elapsed = int(time.monotonic() - started)
+        return ('2/4. ИИ-модель BS-RoFormer разделяет трек\n'
+                f'Ориентировочно: {separation_estimate(duration)}\n'
+                f'Прошло: {elapsed // 60:02d}:{elapsed % 60:02d}\n'
+                'Время зависит от записи и запуска модели.')
+    await status.edit_text(message())
+    task = asyncio.create_task(separate_excerpt(path, url, token))
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=refresh_seconds)
+            if done:
+                break
+            try:
+                await status.edit_text(message())
+            except Exception as error:
+                log.warning('Could not update separation stage: %s', type(error).__name__)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def unpack_stems(payload: bytes, root: Path) -> tuple[Path, Path]:
@@ -286,10 +308,10 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
         duration = getattr(item, 'duration', None)
         if duration:
             body += f'Длительность: {duration // 60:02d}:{duration % 60:02d}\n'
-        body += '\nРазделение: 2 дорожки — вокал и инструментал\nФормат: MP3 · 320 kbps\nОбработка: Modal GPU'
+        body += '\nРазделение: 2 дорожки — вокал и инструментал\nФормат: MP3 · 320 kbps\nОбработка: ИИ-модель BS-RoFormer'
         await message.answer(body, reply_markup=buttons([
-            [('🧪 Тест · первые 60 сек', f'vtest:preview:{key}')],
-            [('🎛 Разделить весь трек', f'vtest:full:{key}')],
+            [('Караоке (голос+инструментал)', f'vtest:full:{key}')],
+            [('Распознать текст', f'a2t:source:{key}')],
         ]))
 
     @router.message(Command('vocaltest'))
@@ -331,7 +353,7 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
                 await query.answer('Файл больше не хранится на сервере.', show_alert=True)
                 return
             await query.answer()
-            await query.message.answer_document(FSInputFile(path, filename=f'{card["title"][:80]} - {action}.mp3'))
+            await query.message.answer_document(FSInputFile(path, filename=f'{STEM_PREFIXES[action]} {card["title"][:80]}.mp3'))
             return
         if action not in {'preview', 'full'}:
             await query.answer('Неверная кнопка', show_alert=True)
@@ -344,7 +366,7 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
             await query.message.answer('Разделение уже выполняется. Дождитесь результата.')
             return
         async with lock:
-            status = await query.message.answer('Готовлю аудио для Modal…')
+            status = await query.message.answer('1/4. Готовлю аудио для разделения…')
             started = time.monotonic()
             try:
                 with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
@@ -358,23 +380,24 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
                     duration = await audio_duration(source)
                     if action == 'full' and duration > MAX_TRACK_SECONDS:
                         raise VocalTestError('Для админ-теста весь трек должен быть не длиннее 10 минут. '
-                                             'Выберите тест первых 60 секунд.')
+                                             'Пришлите более короткий фрагмент.')
                     clip = temp / 'original.mp3'
                     seconds = TEST_SECONDS if action == 'preview' else MAX_TRACK_SECONDS
                     await prepare_excerpt(source, clip, seconds)
                     duration = await audio_duration(clip)
-                    await status.edit_text('Modal разделяет трек. Холодный запуск может занять несколько минут…')
-                    payload = await separate_excerpt(clip, os.environ['MODAL_VOCAL_URL'], os.environ['MODAL_VOCAL_TOKEN'])
+                    payload = await separate_with_status(clip, os.environ['MODAL_VOCAL_URL'],
+                                                         os.environ['MODAL_VOCAL_TOKEN'], status, duration)
+                    await status.edit_text('3/4. Готовлю дорожки: вокал и инструментал…')
                     vocals, instrumental = unpack_stems(payload, temp)
                     # Persist only finished files for download buttons; incoming files are temporary.
                     result = root / key
                     result.mkdir(mode=0o700, exist_ok=True)
                     names = [('original', clip, 'Оригинал'), ('vocals', vocals, 'Вокал'),
-                             ('instrumental', instrumental, 'Аккомпанемент')]
+                             ('instrumental', instrumental, 'Инструментал')]
                     media = []
                     cover, thumb = await prepare_cover(source, temp, bot, card.get('thumbnail'))
                     for name, path, label in names:
-                        track_title = card['title'] if name == 'original' else f'{card["title"]} [{name}]'
+                        track_title = f'{STEM_PREFIXES[name]} {card["title"]}'
                         write_audio_tags(path, {'track': track_title, 'artist': card['artist'],
                                                 'album': card.get('album', '')}, track_title)
                         target = result / (name + '.mp3')
@@ -385,6 +408,7 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
                             performer=card['artist'][:64] or None, duration=duration,
                             thumbnail=FSInputFile(thumb) if thumb else None))
                     details = result_details(card, bot_username)
+                    await status.edit_text('4/4. Отправляю результат в Telegram…')
                     if cover:
                         await bot.send_photo(query.message.chat.id, FSInputFile(cover),
                                              caption=details, parse_mode='HTML')
@@ -399,7 +423,7 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
                         'Скачать дорожки (файлы хранятся 2 часа):',
                         reply_markup=buttons([
                             [('Оригинал', f'vtest:original:{key}'), ('Вокал', f'vtest:vocals:{key}'),
-                             ('Аккомпанемент', f'vtest:instrumental:{key}')],
+                             ('Инструментал', f'vtest:instrumental:{key}')],
                             [('← Назад', 'menu:home')],
                         ]))
                     try:

@@ -24,6 +24,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity, ReplyParameters
 
 from .i18n import tr
+from .integrations.modal_billing import billing_status
+from .integrations.modal_transcription import create_router as create_transcription_router
 from .integrations.modal_vocals import create_router as create_modal_vocal_router, cleanup_results as cleanup_modal_results
 from .web.links import public_path, start_server
 from .media.downloader import MediaError, estimated_size, is_portrait, normalize_media_url, offered_heights
@@ -33,6 +35,7 @@ from .media.search import candidates as search_candidates
 from .data.storage import Storage
 from .media.url_validation import validate_platform_url
 from .media.ranges import parse_clip_range, split_timed_url, MAX_CLIP_SECONDS
+from .ops.user_errors import error_html, error_detail, safe_error_detail
 from .ops.error_log import configure_error_log, prune_error_logs, worker_error_stream
 from .ops.bug_reports import BugReportStore, STATUSES as BUG_REPORT_STATUSES
 from .ops.changelog import latest_entry
@@ -72,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.03.35"
+SCRIPT_VERSION = "2026.12.08.11.30"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -278,7 +281,7 @@ async def _fetch_metadata_locked(url: str, waiting: Message | None = None, langu
                 raise MediaError(tr(language, "spotify_unavailable"), code="spotify_unavailable",
                                  suggestion_urls=suggestions)
             raise MediaError(str(payload.get("error") or "Не удалось получить данные."),
-                             code=payload.get("error_code"))
+                             code=payload.get("error_code"), diagnostic=payload.get("diagnostic", ""))
         return payload["info"]
 
 
@@ -732,7 +735,8 @@ def result_buttons(job_id: str, is_audio: bool, *, owner_only: bool = False) -> 
         rows = [[("Скачать заново", f"again:{job_id}")],
                 [("Обрезать / сменить формат / битрейт", f"audioedit:{job_id}")]]
         if owner_only:
-            rows.append([("🎛 Разделить на дорожки · тест", "vtest:open")])
+            rows.append([("Караоке (голос+инструментал)", "vtest:open")])
+            rows.append([("Распознать текст", "a2t:open")])
         return keyboard(rows)
     return keyboard([[ ("Скачать заново", f"again:{job_id}") ],
                      [("Извлечь аудио", f"audio:{job_id}") ],
@@ -796,7 +800,8 @@ def unavailable_text(chat_id: int) -> str:
     return "Бот временно недоступен: на сервере идут технические работы."
 
 
-async def change_status(job_id: str, text: str, *, force: bool = False, link_url: str = "") -> None:
+async def change_status(job_id: str, text: str, *, force: bool = False, link_url: str = "",
+                        diagnostic: str = "") -> None:
     now = time.monotonic()
     if not force and now - last_progress.get(job_id, 0) < 4:
         return
@@ -830,6 +835,13 @@ async def change_status(job_id: str, text: str, *, force: bool = False, link_url
         entities.append(MessageEntity(type="text_link", offset=len(prefix.encode("utf-16-le")) // 2,
                                       length=len("Ссылка на файл"), url=link_url))
         text = prefix + "Ссылка на файл"
+    if diagnostic:
+        details = "Подробности ошибки\n\n" + safe_error_detail(diagnostic)
+        prefix = text + "\n\n"
+        entities.append(MessageEntity(type="expandable_blockquote",
+                                      offset=len(prefix.encode("utf-16-le")) // 2,
+                                      length=len(details.encode("utf-16-le")) // 2))
+        text = prefix + details
     markup = keyboard([[("Отменить", f"cancel:{job_id}")]]) if row["status"] in ("queued", "downloading", "processing", "uploading") else None
     try:
         if row["status_message_id"]:
@@ -1212,6 +1224,7 @@ def admin_buttons(language: str = "ru") -> InlineKeyboardMarkup:
         [(tr(language, "admin_clean"), "adm:clean")],
     ]
     buttons = keyboard(rows).inline_keyboard
+    buttons.append([InlineKeyboardButton(text="Modal · баланс и расходы ↗", url="https://modal.com/settings")])
     if PUBLIC_BASE_URL:
         buttons.append([InlineKeyboardButton(text=tr(language, "admin_changelog"), url=PUBLIC_BASE_URL + "/CHANGELOG.txt")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -1281,7 +1294,7 @@ async def admin_command(message: Message) -> None:
     if message.chat.type != "private" or not message.from_user or not is_owner(message.from_user.id):
         return
     language = storage.settings(message.from_user.id)["language"]
-    await message.answer(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}",
+    await message.answer(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n{await billing_status(Path(__file__).resolve().parents[2])}",
                          reply_markup=admin_buttons(language))
 
 
@@ -1294,7 +1307,7 @@ async def admin_callback(query: CallbackQuery) -> None:
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     if action == "back":
-        await query.message.edit_text(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}",
+        await query.message.edit_text(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n{await billing_status(Path(__file__).resolve().parents[2])}",
                                       reply_markup=admin_buttons(language))
     elif action == "bugs":
         filter_name = parts[2] if len(parts) > 2 and parts[2] in {"active", "closed", "all"} else "active"
@@ -1880,7 +1893,7 @@ async def receive_url(message: Message) -> None:
             markup = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text=tr(language, "yandex_search_youtube"), url=exc.suggestion_url)
             ]])
-        await waiting.edit_text(str(exc), reply_markup=markup)
+        await waiting.edit_text(error_html(exc), parse_mode="HTML", reply_markup=markup)
         if exc.code == "yandex_access_error":
             await notify_yandex_access_problem()
         if exc.code == "yandex_not_configured" and OWNER_ID:
@@ -1906,7 +1919,8 @@ async def receive_url(message: Message) -> None:
     except Exception as exc:
         log.warning("Metadata failed for %s: %s: %s", _safe_log_url(url),
                     type(exc).__name__, _safe_log_detail(str(exc)))
-        await waiting.edit_text("Не удалось получить данные. Проверьте ссылку и доступность ролика.")
+        await waiting.edit_text(error_html(exc, "Не удалось получить данные. Проверьте ссылку и доступность ролика."),
+                                parse_mode="HTML")
         return
     if inline_range:
         start, end = inline_range
@@ -2507,7 +2521,8 @@ async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
                         f"{tr(language, 'download_stage')}\n{progress_bar(amount, total)}\n{detail}",
                     )
                 elif event.get("type") == "error":
-                    raise MediaError(str(event.get("message") or "Не удалось обработать файл.")[:250])
+                    raise MediaError(str(event.get("message") or "Не удалось обработать файл.")[:250],
+                                     diagnostic=str(event.get("diagnostic") or ""))
                 elif event.get("type") == "result":
                     final_path = Path(str(event.get("path") or ""))
             await process.wait()
@@ -2733,7 +2748,7 @@ async def worker() -> None:
             else:
                 text = unavailable_text(row["owner_id"]) if disk_critical() else (
                     "Загрузка отменена." if cancelled else f"Ошибка: {str(exc)[:350]}")
-                await change_status(row["id"], text, force=True)
+                await change_status(row["id"], text, force=True, diagnostic="" if cancelled else error_detail(exc))
             if not storage.get(row["id"])["file_path"]:
                 shutil.rmtree(DATA_DIR / "jobs" / row["id"], ignore_errors=True)
         finally:
@@ -2973,6 +2988,8 @@ async def main() -> None:
                  BotCommand(command="dd", description="Скачать видео по ссылке"),
                  BotCommand(command="status", description="Состояние сервера и очереди"),
                  BotCommand(command="admin", description="Панель администратора"),
+                 BotCommand(command="v2t", description="Транскрибировать аудио"),
+                 BotCommand(command="a2t", description="Транскрибировать аудио"),
                  BotCommand(command="vocaltest", description="Тест Modal: ответьте на аудио"),
                  BotCommand(command="help", description="Справка"),
                  BotCommand(command="cancel", description="Отменить текущую задачу")],
@@ -2986,6 +3003,7 @@ async def main() -> None:
         except Exception as exc:
             log.warning("Could not set bot commands: %s", type(exc).__name__)
     dp = Dispatcher()
+    dp.include_router(create_transcription_router(OWNER_ID, DATA_DIR))
     dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR, BOT_USERNAME))
     dp.include_router(router)
     required_tasks = [asyncio.create_task(worker(), name="download worker"),

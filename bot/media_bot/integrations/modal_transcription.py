@@ -1,0 +1,215 @@
+"""Private admin pilot: recorder audio -> language card -> Modal -> text/TXT."""
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import os
+import secrets
+import tempfile
+import time
+from pathlib import Path
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+
+from .modal_http import ModalRequestError, upload_audio
+from .modal_vocals import AUDIO_EXTENSIONS, audio_duration, VocalTestError
+
+LANGUAGES = {'ru': 'Русский', 'en': 'Английский', 'tt': 'Татарский', 'auto': 'Автоопределение'}
+MAX_BYTES = 50 * 1024**2
+TTL = 7200
+log = logging.getLogger(__name__)
+
+
+def attachment(message: Message | None):
+    if message is None or message.video or message.video_note:
+        return None
+    if message.audio or message.voice:
+        return message.audio or message.voice
+    document = message.document
+    if document and (Path(document.file_name or '').suffix.lower() in AUDIO_EXTENSIONS
+                     or (document.mime_type or '').startswith('audio/')):
+        return document
+    return None
+
+
+def card_markup(key: str, language: str, choosing: bool = False) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text='Транскрибировать', callback_data=f'a2t:run:{key}')],
+            [InlineKeyboardButton(text=f'Язык: {LANGUAGES[language]}', callback_data=f'a2t:languages:{key}')]]
+    if choosing:
+        rows.extend([[InlineKeyboardButton(text=('✓ ' if code == language else '') + label,
+                                          callback_data=f'a2t:{code}:{key}')]
+                     for code, label in LANGUAGES.items()])
+    rows.append([InlineKeyboardButton(text='← Назад', callback_data='menu:home')])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def create_router(owner_id: int, data_dir: Path) -> Router:
+    router = Router(name='admin_modal_transcription')
+    pending: dict[int, float] = {}
+    lock = asyncio.Lock()
+    root = data_dir / 'transcription'
+
+    def allowed(message: Message, user: int | None) -> bool:
+        return bool(owner_id and user == owner_id and message.chat.type == 'private'
+                    and message.chat.id == owner_id)
+
+    def save(key: str, card: dict) -> None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = root / f'{key}.json'
+        temporary = path.with_suffix('.tmp')
+        with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
+            json.dump(card, stream, ensure_ascii=False)
+        os.replace(temporary, path)
+
+    def load(key: str) -> dict:
+        if len(key) != 32 or any(character not in '0123456789abcdef' for character in key):
+            raise ModalRequestError('Карточка недоступна.')
+        try:
+            card = json.loads((root / f'{key}.json').read_text())
+            if card['expires_at'] <= time.time():
+                raise ValueError
+            return card
+        except (OSError, ValueError, KeyError) as error:
+            raise ModalRequestError('Пришлите аудио заново: срок действия карточки истёк.') from error
+
+    async def show_card(message: Message) -> None:
+        item = attachment(message) or attachment(message.reply_to_message)
+        if item is None:
+            pending[owner_id] = time.time() + 600
+            await message.answer('Пришлите аудиофайл или голосовое сообщение. Также можно добавить '
+                                 '/v2t или /a2t в подпись к файлу либо ответить этой командой на аудио.')
+            return
+        if not item.file_size or not 0 < item.file_size <= MAX_BYTES:
+            await message.answer('Пришлите непустое аудио до 50 МБ и длительностью до 30 минут.')
+            return
+        await show_source_card(message, item.file_id,
+                               str(getattr(item, 'file_name', None) or 'Запись диктофона')[:120])
+
+    async def show_source_card(message: Message, file_id: str, title: str) -> None:
+        pending.pop(owner_id, None)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path in root.glob('*.json'):
+            if path.stat().st_mtime < time.time() - TTL:
+                path.unlink(missing_ok=True)
+        key = secrets.token_hex(16)
+        save(key, {'file_id': file_id, 'title': title, 'language': 'ru',
+                   'expires_at': time.time() + TTL, 'state': 'ready'})
+        await message.answer(f'Аудио: {title}\nРаспознавание текста · до 30 минут\nОбработка: ИИ-модель Whisper large-v3-turbo',
+                             parse_mode=None, reply_markup=card_markup(key, 'ru'))
+
+    @router.message(Command('v2t', 'a2t'))
+    async def command(message: Message) -> None:
+        if allowed(message, message.from_user.id if message.from_user else None):
+            await show_card(message)
+
+    @router.message(lambda message: bool(message.from_user and message.from_user.id == owner_id
+                    and pending.get(owner_id, 0) > time.time() and attachment(message)))
+    async def next_audio(message: Message) -> None:
+        if allowed(message, message.from_user.id if message.from_user else None):
+            await show_card(message)
+
+    @router.callback_query(F.data.startswith('a2t:'))
+    async def callback(query: CallbackQuery, bot: Bot) -> None:
+        if not query.message or not allowed(query.message, query.from_user.id):
+            await query.answer('Доступно только администратору.', show_alert=True)
+            return
+        if query.data == 'a2t:open':
+            await query.answer()
+            await show_card(query.message)
+            return
+        try:
+            _, action, key = (query.data or '').split(':')
+            if action == 'source':
+                if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+                    raise ModalRequestError('Карточка недоступна.')
+                try:
+                    source = json.loads((data_dir / 'modal-tests' / f'{key}.json').read_text())
+                    if source['expires_at'] <= time.time():
+                        raise ValueError
+                    file_id, title = source['file_id'], source.get('title', 'Аудио')
+                except (OSError, ValueError, KeyError) as error:
+                    raise ModalRequestError('Пришлите аудио заново: карточка недоступна.') from error
+                await query.answer()
+                await show_source_card(query.message, file_id, title)
+                return
+            card = load(key)
+            if action == 'languages' or action in LANGUAGES:
+                if card['state'] != 'ready':
+                    raise ModalRequestError('Задача уже запущена. Пришлите аудио заново для нового распознавания.')
+                if action in LANGUAGES:
+                    card['language'] = action
+                    save(key, card)
+                await query.answer()
+                await query.message.edit_reply_markup(
+                    reply_markup=card_markup(key, card['language'], action == 'languages'))
+                return
+            if action != 'run':
+                raise ModalRequestError('Неизвестная кнопка.')
+            if card['state'] != 'ready':
+                raise ModalRequestError('Задача уже запущена или завершена.')
+            if lock.locked():
+                raise ModalRequestError('Дождитесь завершения предыдущего распознавания.')
+            if (data_dir / 'maintenance').exists():
+                raise ModalRequestError('Идут технические работы. Попробуйте позже.')
+            url, token = os.environ.get('MODAL_TRANSCRIBE_URL', ''), os.environ.get('MODAL_TRANSCRIBE_TOKEN', '')
+            if not url or not token:
+                raise ModalRequestError('Распознавание ещё не настроено на сервере.')
+        except (ModalRequestError, ValueError) as error:
+            await query.answer(str(error), show_alert=True)
+            return
+        await query.answer()
+        async with lock:
+            # Reload inside lock: a second queued click cannot submit another POST.
+            card = load(key)
+            if card['state'] != 'ready':
+                return
+            card['state'] = 'running'
+            save(key, card)
+            status = await query.message.answer('1/3. Готовлю данные для распознавания…')
+            try:
+                with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
+                    source = Path(directory) / 'recording.audio'
+                    await bot.download(card['file_id'], destination=source, timeout=180)
+                    if not 0 < source.stat().st_size <= MAX_BYTES:
+                        raise ModalRequestError('Аудиофайл пустой или превышает 50 МБ.')
+                    if await audio_duration(source) > 1800:
+                        raise ModalRequestError('В первом выпуске доступны записи до 30 минут.')
+                    await status.edit_text('2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь…\nПервый запуск может занять несколько минут.')
+                    payload = await upload_audio(source, url, token, fields={'language': card['language']},
+                                                 max_bytes=8 * 1024**2, timeout=720)
+                    await status.edit_text('3/3. Готовлю текст и файл TXT…')
+                    result = json.loads(payload)
+                    text = result.get('text')
+                    if not isinstance(text, str):
+                        raise ModalRequestError('Modal вернул некорректный результат.')
+                    if not text.strip():
+                        await status.edit_text('Речь не обнаружена. Попробуйте другой язык или запись.')
+                    else:
+                        language = LANGUAGES.get(result.get('language'), result.get('language', ''))
+                        # Short transcript in chat; full transcript always attached, no truncation of TXT.
+                        excerpt = text if len(text) <= 3500 else text[:3500] + '\n\nПолный текст — в файле TXT.'
+                        await status.edit_text(f'Язык: {html.escape(str(language))}\n\n{html.escape(excerpt)}',
+                                               parse_mode='HTML')
+                        await query.message.answer_document(
+                            BufferedInputFile(text.encode('utf-8'), filename='transcript.txt'),
+                            caption='Транскрипция аудио', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                InlineKeyboardButton(text='← Назад', callback_data='menu:home')]]))
+                card['state'] = 'done'
+            except (ModalRequestError, VocalTestError) as error:
+                card['state'] = 'failed'
+                await status.edit_text(str(error), parse_mode=None)
+            except asyncio.TimeoutError:
+                card['state'] = 'failed'
+                await status.edit_text('Время ожидания Modal истекло. Попробуйте более короткую запись.')
+            except Exception as error:
+                card['state'] = 'failed'
+                log.error('Audio transcription failed: %s', type(error).__name__)
+                await status.edit_text('Не удалось распознать аудио. Проверьте журнал сервера.')
+            finally:
+                save(key, card)
+    return router

@@ -11,6 +11,7 @@ from pathlib import Path
 from ..media.downloader import MediaError, download_media
 from .network_guard import install_public_network_guard
 from .protocol import protocol_stream
+from ..ops.user_errors import safe_error_detail, error_detail
 
 
 _output = None
@@ -60,10 +61,11 @@ def main() -> None:
                                 max_video_dimension)
     except MediaError as exc:
         print(f"MediaError: {exc}", file=sys.stderr, flush=True)
-        emit("error", message=str(exc)[:250])
-    except Exception:
+        emit("error", message=str(exc)[:250], diagnostic=error_detail(exc))
+    except Exception as exc:
         traceback.print_exc(file=sys.stderr)
-        emit("error", message="Не удалось скачать или подготовить файл.")
+        emit("error", message="Не удалось скачать или подготовить файл.",
+             diagnostic=safe_error_detail(f"{type(exc).__name__}: {exc}"))
     else:
         emit("result", path=str(result))
 
