@@ -617,12 +617,10 @@ class BotRegressions(unittest.TestCase):
              patch.object(app_module, "is_owner", return_value=True):
             asyncio.run(app_module.change_status("job", f"{info['title']}\n\nФормат: MP3\nСкачивание", force=True))
         args, kwargs = fake_bot.send_message.await_args
-        self.assertTrue(args[1].startswith(expected + "\nmusic.yandex.ru → Telegram\n\nФормат: MP3"))
+        self.assertTrue(args[1].startswith(expected + "\nЯндекс Музыка → Telegram\n\nФормат: MP3"))
         self.assertEqual(kwargs["entities"][0].length,
                          len(expected.encode("utf-16-le")) // 2)
-        source_entity = next(entity for entity in kwargs["entities"] if entity.type == "code")
-        self.assertEqual(source_entity.length,
-                         len("music.yandex.ru → Telegram".encode("utf-16-le")) // 2)
+        self.assertFalse(any(entity.type == "code" for entity in kwargs["entities"]))
 
     def test_card_links_hash_to_preview_and_hides_author_and_views(self):
         info = {"title": "Пост", "webpage_url": "https://www.instagram.com/reel/abc/",

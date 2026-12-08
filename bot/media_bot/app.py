@@ -75,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.50"
+SCRIPT_VERSION = "2026.12.08.11.60"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -908,6 +908,8 @@ def source_label(url: str) -> str:
         return "Instagram"
     if host in {"youtube.com", "youtu.be", "youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "YouTube"
+    if host in {"music.yandex.ru", "music.yandex.com"}:
+        return "Яндекс Музыка"
     if host in {"soundcloud.com", "on.soundcloud.com"}:
         return "SoundCloud"
     if host in {"mixcloud.com", "on.mixcloud.com"}:
