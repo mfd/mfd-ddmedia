@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import io
 import html
 import re
@@ -57,9 +59,18 @@ async def prepare_excerpt(source: Path, target: Path, seconds: int = TEST_SECOND
         raise VocalTestError('Не удалось прочитать аудиофайл. Пришлите MP3, M4A, WAV или FLAC.')
 
 
-async def separate_excerpt(path: Path, url: str, token: str) -> bytes:
+async def separate_excerpt(path: Path, url: str, token: str, on_event=None) -> bytes:
     try:
-        return await upload_audio(path, url, token, max_bytes=MAX_ZIP_BYTES)
+        if on_event is None:
+            return await upload_audio(path, url, token, max_bytes=MAX_ZIP_BYTES)
+        payload = await upload_audio(path, url, token, fields={'stream': 'true'},
+                                     max_bytes=MAX_ZIP_BYTES * 4 // 3 + 1024**2, on_event=on_event)
+        if payload.startswith(b'PK'):
+            return payload  # Older worker returns ZIP directly.
+        try:
+            return base64.b64decode(json.loads(payload)['zip'], validate=True)
+        except (KeyError, ValueError, TypeError, binascii.Error) as error:
+            raise VocalTestError('Modal вернул некорректный архив.') from error
     except ModalRequestError as error:
         raise VocalTestError(str(error)) from error
 
@@ -74,14 +85,33 @@ def separation_estimate(seconds: int) -> str:
 async def separate_with_status(path: Path, url: str, token: str, status,
                                duration: int, refresh_seconds: float = 8) -> bytes:
     started = time.monotonic()
+    completed = total = 0
+    remaining = None
+
+    async def progress(event: dict) -> None:
+        nonlocal completed, total, remaining
+        completed = event['completed']
+        total = event['total']
+        remaining = event.get('remaining_seconds')
+
     def message() -> str:
         elapsed = int(time.monotonic() - started)
+        percent = min(100, 100 * completed // total) if total else 0
+        filled = percent // 10
+        details = f'Обработано: {completed} / {total} шагов\n' if total else ''
+        if total and completed == total:
+            estimate = 'Готовлю файлы дорожек…'
+        elif remaining is not None:
+            seconds = int(remaining)
+            estimate = f'Осталось примерно: {seconds // 60:02d}:{seconds % 60:02d}'
+        else:
+            estimate = f'Оставшееся время уточняется… (обычно {separation_estimate(duration)})'
         return ('2/4. ИИ-модель BS-RoFormer разделяет трек\n'
-                f'Ориентировочно: {separation_estimate(duration)}\n'
-                f'Прошло: {elapsed // 60:02d}:{elapsed % 60:02d}\n'
-                'Время зависит от записи и запуска модели.')
+                f"[{'■' * filled}{'□' * (10 - filled)}] {percent}%\n"
+                f'{details}Прошло: {elapsed // 60:02d}:{elapsed % 60:02d}\n{estimate}')
+
     await status.edit_text(message())
-    task = asyncio.create_task(separate_excerpt(path, url, token))
+    task = asyncio.create_task(separate_excerpt(path, url, token, on_event=progress))
     try:
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=refresh_seconds)
@@ -281,7 +311,8 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
         return InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows])
 
-    async def show_card(message: Message, actor_id: int | None = None) -> None:
+    async def show_card(message: Message, actor_id: int | None = None, *,
+                        start_directly: bool = False) -> str | None:
         if not allowed(message, actor_id or (message.from_user.id if message.from_user else None)):
             return
         source = message if audio_attachment(message) else message.reply_to_message
@@ -306,6 +337,8 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
                 'title': title, 'artist': artist, 'expires_at': time.time() + RESULT_TTL,
                 'thumbnail': getattr(getattr(item, 'thumbnail', None), 'file_id', None)}
         save(key, card)
+        if start_directly:
+            return key
         body = f'🎵 {title}\n' + (f'Исполнитель: {artist}\n' if artist else '')
         duration = getattr(item, 'duration', None)
         if duration:
@@ -315,6 +348,7 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
             [('Караоке (голос+инструментал)', f'vtest:full:{key}')],
             [('Распознать текст', f'a2t:source:{key}')],
         ]))
+        return key
 
     @router.message(Command('vocaltest'))
     async def command(message: Message) -> None:
@@ -330,16 +364,23 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
         if not query.message or not allowed(query.message, query.from_user.id):
             await query.answer('Доступно только администратору.', show_alert=True)
             return
-        if query.data == 'vtest:open':
-            await query.answer()
-            await show_card(query.message, query.from_user.id)
-            return
         if query.data == 'vtest:help':
             await query.answer()
             await query.message.answer('Отправьте аудио в этот чат или ответьте на готовый аудиотрек '
                                        'командой /vocaltest. Появится карточка разделения.')
             return
-        parts = (query.data or '').split(':')
+        direct = query.data == 'vtest:open'
+        if direct:
+            if lock.locked() or (data_dir / 'maintenance').exists():
+                await query.answer('Бот занят. Попробуйте немного позже.', show_alert=True)
+                return
+            await query.answer()
+            key = await show_card(query.message, query.from_user.id, start_directly=True)
+            if key is None:
+                return
+            parts = ['vtest', 'full', key]
+        else:
+            parts = (query.data or '').split(':')
         if len(parts) != 3:
             await query.answer('Неверная кнопка', show_alert=True)
             return
@@ -363,7 +404,8 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
         if (data_dir / 'maintenance').exists():
             await query.answer('Идут технические работы. Попробуйте после уведомления о завершении.', show_alert=True)
             return
-        await query.answer()
+        if not direct:
+            await query.answer()
         if lock.locked():
             await query.message.answer('Разделение уже выполняется. Дождитесь результата.')
             return

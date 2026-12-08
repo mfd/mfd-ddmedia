@@ -61,7 +61,8 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_stage_timer_does_not_repeat_model_request(self):
         from media_bot.integrations import modal_vocals as module
         status=SimpleNamespace(edit_text=AsyncMock())
-        async def inference(*args):
+        async def inference(*args, on_event):
+            await on_event({"completed": 1, "total": 4, "remaining_seconds": 3})
             await asyncio.sleep(.025)
             return b'zip'
         with patch.object(module, 'separate_excerpt', AsyncMock(side_effect=inference)) as request:
@@ -72,6 +73,7 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(status.edit_text.await_count,1)
         self.assertIn('BS-RoFormer',status.edit_text.await_args.args[0])
         self.assertIn('Прошло:',status.edit_text.await_args.args[0])
+        self.assertIn('25%', status.edit_text.await_args.args[0])
 
 
     async def test_result_is_three_audio_players_and_download_buttons(self):

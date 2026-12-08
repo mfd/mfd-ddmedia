@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import queue
+import time
+from unittest.mock import patch
+
 import hmac
 import io
 import logging
@@ -38,8 +44,8 @@ image = (
 
 # These dependencies are installed in the remote image, not required by the CLI.
 with image.imports():
-    from fastapi import File, Header, HTTPException, UploadFile
-    from fastapi.responses import Response
+    from fastapi import File, Form, Header, HTTPException, UploadFile
+    from fastapi.responses import Response, StreamingResponse
 
 app = modal.App("mfd-ddmedia-vocal-remover")
 
@@ -78,64 +84,99 @@ class VocalRemover:
         self,
         file: UploadFile = File(...),
         authorization: str | None = Header(default=None),
+        stream: bool = Form(False),
     ) -> Response:
+        if not hmac.compare_digest((authorization or "").encode(), self.authorization):
+            file.file.close()
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        temporary = tempfile.TemporaryDirectory(prefix="vocal-request-")
+        root = Path(temporary.name)
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aiff", ".ac3"}:
+            suffix = ".wav"
+        source = root / f"input{suffix}"
         try:
-            if not hmac.compare_digest(
-                (authorization or "").encode("utf-8"), self.authorization
-            ):
-                raise HTTPException(
-                    status_code=401,
-                    detail="Unauthorized",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
+            with source.open("wb") as destination:
+                shutil.copyfileobj(file.file, destination, length=1024 * 1024)
+            if not source.stat().st_size:
+                raise HTTPException(status_code=400, detail="Audio file is empty")
+        except BaseException:
+            temporary.cleanup()
+            raise
+        finally:
+            file.file.close()
+        if not stream:
+            with temporary:
+                payload = self.run_separation(source)
+            return Response(payload, media_type="application/zip",
+                            headers={"Content-Disposition": 'attachment; filename="stems.zip"'})
 
-            # Separator has mutable output paths; requests must not share them.
-            with self.lock, tempfile.TemporaryDirectory(prefix="vocal-request-") as directory:
-                root = Path(directory)
-                # Only retain a known extension, never the client's path/name.
-                suffix = Path(file.filename or "").suffix.lower()
-                if suffix not in {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aiff", ".ac3"}:
-                    suffix = ".wav"
-                source = root / f"input{suffix}"
-                with source.open("wb") as destination:
-                    shutil.copyfileobj(file.file, destination, length=1024 * 1024)
-                if source.stat().st_size == 0:
-                    raise HTTPException(status_code=400, detail="Audio file is empty")
+        events = queue.Queue()
 
-                model = self.separator.model_instance
-                if model is None:
-                    raise RuntimeError("Separation model is not initialized")
-                previous_dir = self.separator.output_dir
-                previous_model_dir = model.output_dir
-                try:
-                    # The architecture retains its own copy of output_dir.
-                    self.separator.output_dir = directory
-                    model.output_dir = directory
+        def run():
+            try:
+                with temporary:
+                    payload = self.run_separation(source, events.put)
+                events.put({"type": "result", "data": {"zip": base64.b64encode(payload).decode("ascii")}})
+            except Exception:
+                logger.exception("Audio separation failed")
+                events.put({"type": "error"})
+
+        def stream_events():
+            threading.Thread(target=run, daemon=True).start()
+            while True:
+                event = events.get()
+                yield json.dumps(event).encode() + b"\n"
+                if event["type"] != "progress":
+                    return
+
+        return StreamingResponse(stream_events(), media_type="application/x-ndjson")
+
+    def run_separation(self, source: Path, publish=None) -> bytes:
+        from audio_separator.separator.architectures import mdxc_separator
+
+        root = source.parent
+        directory = str(root)
+        with self.lock:
+            original = mdxc_separator.tqdm
+
+            def tracked(iterable, *args, **kwargs):
+                total = len(iterable)
+                started = time.monotonic()
+                last = started
+                publish({"type": "progress", "completed": 0, "total": total})
+                for completed, item in enumerate(original(iterable, *args, **kwargs), 1):
+                    yield item
+                    now = time.monotonic()
+                    if completed == total or now - last >= 2:
+                        last = now
+                        publish({"type": "progress", "completed": completed, "total": total,
+                                 "remaining_seconds": (now - started) * (total - completed) / completed})
+
+            model = self.separator.model_instance
+            if model is None:
+                raise RuntimeError("Separation model is not initialized")
+            previous_dir = self.separator.output_dir
+            previous_model_dir = model.output_dir
+            try:
+                # The architecture retains its own copy of output_dir.
+                self.separator.output_dir = directory
+                model.output_dir = directory
+                with patch.object(mdxc_separator, "tqdm", tracked if publish else original):
                     self.separator.separate(
                         str(source),
                         custom_output_names={"Vocals": "vocals", "Instrumental": "instrumental"},
                     )
-                    archive = io.BytesIO()
-                    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
-                        for name in ("vocals.mp3", "instrumental.mp3"):
-                            stem = root / name
-                            if not stem.is_file() or stem.stat().st_size == 0:
-                                raise RuntimeError(f"Model did not produce {name}")
-                            output.write(stem, arcname=name)
-                    payload = archive.getvalue()
-                finally:
-                    self.separator.output_dir = previous_dir
-                    model.output_dir = previous_model_dir
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+                    for name in ("vocals.mp3", "instrumental.mp3"):
+                        stem = root / name
+                        if not stem.is_file() or stem.stat().st_size == 0:
+                            raise RuntimeError(f"Model did not produce {name}")
+                        output.write(stem, arcname=name)
+                payload = archive.getvalue()
+            finally:
+                self.separator.output_dir = previous_dir
+                model.output_dir = previous_model_dir
 
-            return Response(
-                content=payload,
-                media_type="application/zip",
-                headers={"Content-Disposition": 'attachment; filename="stems.zip"'},
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Audio separation failed")
-            raise HTTPException(status_code=500, detail="Audio separation failed") from exc
-        finally:
-            file.file.close()
+        return payload

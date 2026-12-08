@@ -49,6 +49,8 @@ async def read_progress_stream(content, on_event: Callable[[dict], Awaitable[Non
         if count > max_bytes:
             raise ModalRequestError('Ответ Modal превысил допустимый размер.')
         buffer.extend(chunk)
+        if b'\n' not in chunk:
+            continue
         while b'\n' in buffer:
             line, _, rest = buffer.partition(b'\n')
             buffer = bytearray(rest)
