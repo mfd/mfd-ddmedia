@@ -15,7 +15,7 @@ from pathlib import Path
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+                           InlineKeyboardMarkup, Message, ReplyParameters)
 
 from .modal_http import ModalRequestError, upload_audio
 from .modal_vocals import AUDIO_EXTENSIONS, audio_duration, VocalTestError
@@ -107,7 +107,8 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             raise ModalRequestError('Пришлите аудио заново: срок действия карточки истёк.') from error
 
     async def show_card(message: Message) -> None:
-        item = attachment(message) or attachment(message.reply_to_message)
+        source = message if attachment(message) else message.reply_to_message
+        item = attachment(source)
         if item is None:
             pending[owner_id] = time.time() + 600
             await message.answer('Пришлите аудиофайл или голосовое сообщение. Также можно добавить '
@@ -117,9 +118,14 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             await message.answer('Пришлите непустое аудио до 50 МБ и длительностью до 30 минут.')
             return
         await show_source_card(message, item.file_id,
-                               str(getattr(item, 'file_name', None) or 'Запись диктофона')[:120])
+                               str(getattr(item, 'file_name', None) or 'Запись диктофона')[:120],
+                               getattr(source, 'message_id', None),
+                               'voice' if getattr(source, 'voice', None) else 'audio' if getattr(source, 'audio', None) else 'document')
 
-    async def show_source_card(message: Message, file_id: str, title: str) -> None:
+    async def show_source_card(message: Message, file_id: str, title: str,
+                               source_message_id: int | None, source_kind: str = 'audio') -> None:
+        if type(source_message_id) is not int or source_message_id <= 0:
+            raise ModalRequestError('Ответьте командой /v2t на исходное аудио, чтобы связать тайминги с записью.')
         pending.pop(owner_id, None)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in root.glob('*.json'):
@@ -127,9 +133,11 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 path.unlink(missing_ok=True)
         key = secrets.token_hex(16)
         save(key, {'file_id': file_id, 'title': title, 'language': 'ru',
-                   'expires_at': time.time() + TTL, 'state': 'ready'})
+                   'expires_at': time.time() + TTL, 'state': 'ready',
+                   'source_message_id': source_message_id, 'source_kind': source_kind})
         await message.answer(f'Аудио: {title}\nРаспознавание текста · до 30 минут\nОбработка: ИИ-модель Whisper large-v3-turbo',
-                             parse_mode=None, reply_markup=card_markup(key, 'ru'))
+                             parse_mode=None, reply_markup=card_markup(key, 'ru'),
+                             reply_parameters=ReplyParameters(message_id=source_message_id))
 
     @router.message(Command('v2t', 'a2t'))
     async def command(message: Message) -> None:
@@ -164,7 +172,8 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 except (OSError, ValueError, KeyError) as error:
                     raise ModalRequestError('Пришлите аудио заново: карточка недоступна.') from error
                 await query.answer()
-                await show_source_card(query.message, file_id, title)
+                await show_source_card(query.message, file_id, title, source.get('source_message_id'),
+                                       source.get('source_kind', 'audio'))
                 return
             card = load(key)
             if action == 'languages' or action in LANGUAGES:
@@ -177,6 +186,9 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 await query.message.edit_reply_markup(
                     reply_markup=card_markup(key, card['language'], action == 'languages'))
                 return
+            if action == 'run' and (type(card.get('source_message_id')) is not int
+                                    or card['source_message_id'] <= 0):
+                raise ModalRequestError('Карточка создана до обновления. Ответьте /v2t на исходное аудио.')
             if action != 'run':
                 raise ModalRequestError('Неизвестная кнопка.')
             if card['state'] != 'ready':
@@ -199,7 +211,15 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 return
             card['state'] = 'running'
             save(key, card)
-            status = await query.message.answer('1/3. Готовлю данные для распознавания…')
+            reply = ReplyParameters(message_id=card['source_message_id'])
+            try:
+                status = await query.message.answer('1/3. Готовлю данные для распознавания…',
+                                                    reply_parameters=reply)
+            except Exception:
+                card['state'] = 'ready'
+                save(key, card)
+                await query.message.answer('Не удалось ответить на исходное аудио. Проверьте, что сообщение доступно, и повторите /v2t.')
+                return
             try:
                 with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
                     source = Path(directory) / 'recording.audio'
@@ -248,7 +268,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                                                parse_mode='HTML')
                         await query.message.answer_document(
                             BufferedInputFile(text.encode('utf-8'), filename=transcript_filename(card['title'])),
-                            caption='Транскрипция аудио', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            caption='Транскрипция аудио', reply_parameters=reply, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                 InlineKeyboardButton(text='← Назад', callback_data='menu:home')]]))
                 card['state'] = 'done'
             except (ModalRequestError, VocalTestError) as error:

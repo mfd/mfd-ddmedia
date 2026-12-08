@@ -300,7 +300,9 @@ def create_router(owner_id: int, data_dir: Path, bot_username: str = "") -> Rout
         key = secrets.token_hex(16)
         title = str(getattr(item, 'title', None) or Path(item.file_name or 'Трек').stem)[:100]
         artist = str(getattr(item, 'performer', None) or '')[:100]
-        card = {'file_id': item.file_id, 'suffix': Path(item.file_name or '').suffix.lower(),
+        card = {'source_message_id': getattr(source, 'message_id', None),
+                'source_kind': 'audio' if getattr(source, 'audio', None) else 'document',
+                'file_id': item.file_id, 'suffix': Path(item.file_name or '').suffix.lower(),
                 'title': title, 'artist': artist, 'expires_at': time.time() + RESULT_TTL,
                 'thumbnail': getattr(getattr(item, 'thumbnail', None), 'file_id', None)}
         save(key, card)

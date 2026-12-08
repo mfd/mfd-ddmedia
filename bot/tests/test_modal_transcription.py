@@ -80,7 +80,7 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
 
 class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
     def message(self, user=1, **kwargs):
-        return SimpleNamespace(from_user=SimpleNamespace(id=user),
+        return SimpleNamespace(message_id=201, from_user=SimpleNamespace(id=user),
             chat=SimpleNamespace(id=user, type='private'), audio=None, voice=None, document=None,
             video=None, video_note=None, reply_to_message=None, answer=AsyncMock(), **kwargs)
 
@@ -126,7 +126,7 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
             vocal = root / 'modal-tests'; vocal.mkdir()
             key = 'b'*32
             (vocal / f'{key}.json').write_text(json.dumps({
-                'file_id':'existing-telegram-file','title':'Song','expires_at':9999999999}))
+                'file_id':'existing-telegram-file','title':'Song','expires_at':9999999999,'source_message_id':444}))
             router = module.create_router(1, root)
             message = self.message()
             query = SimpleNamespace(message=message, from_user=message.from_user,
@@ -135,8 +135,22 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
             card = json.loads(next((root / 'transcription').glob('*.json')).read_text())
             self.assertEqual(card['file_id'],'existing-telegram-file')
             self.assertEqual(card['language'],'ru')
+            self.assertEqual(card['source_message_id'],444)
             self.assertEqual(message.answer.await_args.kwargs['reply_markup'].inline_keyboard[0][0].text,
                              'Транскрибировать')
+
+    async def test_command_reply_keeps_audio_id_not_command_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            router = module.create_router(1, Path(directory))
+            message = self.message()
+            source = self.message()
+            source.message_id = 777
+            source.audio = SimpleNamespace(file_id='fixture', file_size=20, file_name='recording.m4a')
+            message.reply_to_message = source
+            await router.message.handlers[0].callback(message)
+            path = next((Path(directory) / 'transcription').glob('*.json'))
+            self.assertEqual(json.loads(path.read_text())['source_message_id'],777)
+            self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id,777)
 
     async def test_transcript_and_txt_returned_only_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -158,6 +172,8 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
             upload.assert_awaited_once()
             self.assertEqual(upload.await_args.kwargs['fields'], {'language':'ru', 'stream':'true'})
             message.answer_document.assert_awaited_once()
+            self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id,201)
+            self.assertEqual(message.answer_document.await_args.kwargs['reply_parameters'].message_id,201)
             self.assertEqual(message.answer_document.await_args.args[0].data.decode(), 'Тест <речи>')
             self.assertIn('&lt;речи&gt;', status.edit_text.await_args.args[0])
             self.assertEqual(json.loads(path.read_text())['state'], 'done')
