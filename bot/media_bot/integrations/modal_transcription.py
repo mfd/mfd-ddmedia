@@ -66,14 +66,16 @@ async def extract_video_audio(source: Path, target: Path, *,
         raise ModalRequestError('Извлечённая аудиодорожка превышает лимит 50 МБ.')
 
 
-def card_markup(key: str, language: str, choosing: bool = False) -> InlineKeyboardMarkup:
+def card_markup(key: str, language: str, choosing: bool = False, *, private: bool = True) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text='Транскрибировать', callback_data=f'a2t:run:{key}')],
             [InlineKeyboardButton(text=f'Язык: {LANGUAGES[language]}', callback_data=f'a2t:languages:{key}')]]
     if choosing:
         rows.extend([[InlineKeyboardButton(text=('✓ ' if code == language else '') + label,
                                           callback_data=f'a2t:{code}:{key}')]
                      for code, label in LANGUAGES.items()])
-    rows.append([InlineKeyboardButton(text='← Назад', callback_data='menu:home')])
+    if private or choosing:
+        back = 'menu:home' if private else f'a2t:back:{key}'
+        rows.append([InlineKeyboardButton(text='← Назад', callback_data=back)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -191,7 +193,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                    'chat_id': message.chat.id})
         label = 'Видео' if source_kind == 'video' else 'Аудио'
         await message.answer(f'{label}: {title}\nРаспознавание текста · до 90 минут\nОбработка: ИИ-модель Whisper large-v3-turbo',
-                             parse_mode=None, reply_markup=card_markup(key, 'ru'),
+                             parse_mode=None, reply_markup=card_markup(key, 'ru', private=message.chat.type == 'private'),
                              reply_parameters=ReplyParameters(message_id=source_message_id))
 
     @router.message(Command('v2t', 'a2t'))
@@ -245,7 +247,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             card = load(key)
             if card.get('chat_id', owner_id) != query.message.chat.id:
                 raise ModalRequestError('Карточка доступна только в исходном чате.')
-            if action == 'languages' or action in LANGUAGES:
+            if action in {'languages', 'back'} or action in LANGUAGES:
                 if card['state'] != 'ready':
                     raise ModalRequestError('Задача уже запущена. Пришлите аудио заново для нового распознавания.')
                 if action in LANGUAGES:
@@ -253,7 +255,8 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                     save(key, card)
                 await query.answer()
                 await query.message.edit_reply_markup(
-                    reply_markup=card_markup(key, card['language'], action == 'languages'))
+                    reply_markup=card_markup(key, card['language'], action == 'languages',
+                                             private=query.message.chat.type == 'private'))
                 return
             if action == 'run' and (type(card.get('source_message_id')) is not int
                                     or card['source_message_id'] <= 0):
@@ -435,12 +438,14 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                         await query.message.answer_document(
                             BufferedInputFile(text.encode('utf-8'), filename=transcript_filename(card['title'])),
                             caption='Транскрипция аудио', reply_parameters=reply, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                InlineKeyboardButton(text='← Назад', callback_data='menu:home')]]))
+                                InlineKeyboardButton(text='← Назад', callback_data='menu:home')]])
+                            if query.message.chat.type == 'private' else None)
                 card['state'] = 'done'
             except asyncio.CancelledError:
                 card['state'] = 'ready'
                 await status.edit_text('Распознавание отменено. Можно запустить снова.',
-                                       reply_markup=card_markup(key, card['language']))
+                                       reply_markup=card_markup(key, card['language'],
+                                                                private=query.message.chat.type == 'private'))
             except (ModalRequestError, VocalTestError) as error:
                 card['state'] = 'failed'
                 await status.edit_text(str(error), parse_mode=None)
