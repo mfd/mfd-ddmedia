@@ -49,6 +49,23 @@ def card_markup(key: str, language: str, choosing: bool = False) -> InlineKeyboa
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def progress_markup(key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='Отменить', callback_data=f'a2t:cancel:{key}')]])
+
+
+def progress_bar(percent: int) -> str:
+    percent = max(0, min(100, percent))
+    filled = min(10, percent // 10)
+    return f"[{'■' * filled}{'□' * (10 - filled)}] {percent}%"
+
+
+def format_time(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return (f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
+            if seconds >= 3600 else f'{seconds // 60:02d}:{seconds % 60:02d}')
+
+
 def transcript_with_timestamps(result: dict) -> str:
     def stamp(value: float) -> str:
         seconds = max(0, int(value))
@@ -80,6 +97,7 @@ def transcript_filename(title: str) -> str:
 def create_router(owner_id: int, data_dir: Path) -> Router:
     router = Router(name='admin_modal_transcription')
     pending: dict[int, float] = {}
+    active_tasks: dict[str, asyncio.Task] = {}
     lock = asyncio.Lock()
     root = data_dir / 'transcription'
 
@@ -161,6 +179,14 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             return
         try:
             _, action, key = (query.data or '').split(':')
+            if action == 'cancel':
+                task = active_tasks.get(key)
+                if task is None or task.done():
+                    await query.answer('Распознавание уже завершено.')
+                    return
+                await query.answer('Отменяю распознавание…')
+                task.cancel()
+                return
             if action == 'source':
                 if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
                     raise ModalRequestError('Карточка недоступна.')
@@ -214,45 +240,93 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             reply = ReplyParameters(message_id=card['source_message_id'])
             try:
                 status = await query.message.answer('1/3. Готовлю данные для распознавания…',
-                                                    reply_parameters=reply)
+                                                    reply_parameters=reply,
+                                                    reply_markup=progress_markup(key))
             except Exception:
                 card['state'] = 'ready'
                 save(key, card)
                 await query.message.answer('Не удалось ответить на исходное аудио. Проверьте, что сообщение доступно, и повторите /v2t.')
                 return
+            task = asyncio.current_task()
+            if task is not None:
+                active_tasks[key] = task
             try:
                 with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
                     source = Path(directory) / 'recording.audio'
                     await bot.download(card['file_id'], destination=source, timeout=180)
                     if not 0 < source.stat().st_size <= MAX_BYTES:
                         raise ModalRequestError('Аудиофайл пустой или превышает 50 МБ.')
-                    if await audio_duration(source) > 1800:
+                    duration = await audio_duration(source)
+                    if duration > 1800:
                         raise ModalRequestError('В первом выпуске доступны записи до 30 минут.')
-                    await status.edit_text('2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь…\nПервый запуск может занять несколько минут.')
+                    started = time.monotonic()
+                    progress_state: dict[str, float | int | None] = {
+                        'percent': 0, 'processed_seconds': 0.0, 'remaining_seconds': None}
+                    progress_edit_lock = asyncio.Lock()
+                    await status.edit_text(
+                        '2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь…\n'
+                        f'{progress_bar(0)}\nОбработано: 00:00 / {format_time(duration)}\n'
+                        'Прошло: 0:00\nОставшееся время уточняется…',
+                        reply_markup=progress_markup(key))
                     last_update = 0.0
-                    async def progress(event: dict) -> None:
-                        nonlocal last_update
-                        now = time.monotonic()
-                        if last_update and now - last_update < 5:
-                            return
-                        percent = max(0, min(99, int(event.get('percent', 0))))
-                        remaining = event.get('remaining_seconds')
+
+                    async def render_progress() -> None:
+                        percent = max(0, min(99, int(progress_state['percent'] or 0)))
+                        processed = progress_state['processed_seconds']
+                        processed = processed if isinstance(processed, (int, float)) else duration * percent / 100
+                        remaining = progress_state['remaining_seconds']
                         if isinstance(remaining, (int, float)) and 0 <= remaining < 86400:
                             seconds = max(1, int(remaining))
                             estimate = f'Осталось примерно: {seconds // 60:02d}:{seconds % 60:02d}'
                         else:
                             estimate = 'Оставшееся время уточняется…'
-                        last_update = now
-                        try:
+                        elapsed = max(0, int(time.monotonic() - started))
+                        async with progress_edit_lock:
                             await status.edit_text(
                                 '2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь\n'
-                                f'Обработано: {percent}%\n{estimate}')
+                                f'{progress_bar(percent)}\n'
+                                f'Обработано: {format_time(min(processed, duration))} / {format_time(duration)}\n'
+                                f'Прошло: {elapsed // 60}:{elapsed % 60:02d}\n{estimate}',
+                                reply_markup=progress_markup(key))
+
+                    async def progress(event: dict) -> None:
+                        nonlocal last_update
+                        now = time.monotonic()
+                        progress_state['percent'] = max(0, min(99, int(event.get('percent', 0))))
+                        processed = event.get('processed_seconds')
+                        if isinstance(processed, (int, float)) and processed >= 0:
+                            progress_state['processed_seconds'] = processed
+                        else:
+                            progress_state['processed_seconds'] = duration * int(progress_state['percent']) / 100
+                        remaining = event.get('remaining_seconds')
+                        progress_state['remaining_seconds'] = (
+                            remaining if isinstance(remaining, (int, float)) and 0 <= remaining < 86400 else None)
+                        if last_update and now - last_update < 5:
+                            return
+                        last_update = now
+                        try:
+                            await render_progress()
                         except Exception as error:
                             log.warning('Could not update transcription progress: %s', type(error).__name__)
-                    payload = await upload_audio(source, url, token,
-                                                 fields={'language': card['language'], 'stream': 'true'},
-                                                 max_bytes=8 * 1024**2, timeout=720, on_event=progress)
-                    await status.edit_text('3/3. Обработано: 100%. Готовлю текст и файл TXT…')
+
+                    async def progress_heartbeat() -> None:
+                        while True:
+                            await asyncio.sleep(5)
+                            try:
+                                await render_progress()
+                            except Exception as error:
+                                log.warning('Could not refresh transcription progress: %s', type(error).__name__)
+
+                    heartbeat = asyncio.create_task(progress_heartbeat())
+                    try:
+                        payload = await upload_audio(source, url, token,
+                                                     fields={'language': card['language'], 'stream': 'true'},
+                                                     max_bytes=8 * 1024**2, timeout=720, on_event=progress)
+                    finally:
+                        heartbeat.cancel()
+                        await asyncio.gather(heartbeat, return_exceptions=True)
+                    await status.edit_text(f'3/3. Готово\n{progress_bar(100)}\nГотовлю текст и файл TXT…',
+                                           reply_markup=None)
                     result = json.loads(payload)
                     raw_text = result.get('text')
                     if not isinstance(raw_text, str):
@@ -271,6 +345,10 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                             caption='Транскрипция аудио', reply_parameters=reply, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                 InlineKeyboardButton(text='← Назад', callback_data='menu:home')]]))
                 card['state'] = 'done'
+            except asyncio.CancelledError:
+                card['state'] = 'ready'
+                await status.edit_text('Распознавание отменено. Можно запустить снова.',
+                                       reply_markup=card_markup(key, card['language']))
             except (ModalRequestError, VocalTestError) as error:
                 card['state'] = 'failed'
                 await status.edit_text(str(error), parse_mode=None)
@@ -282,5 +360,6 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 log.error('Audio transcription failed: %s', type(error).__name__)
                 await status.edit_text('Не удалось распознать аудио. Проверьте журнал сервера.')
             finally:
+                active_tasks.pop(key, None)
                 save(key, card)
     return router
