@@ -738,9 +738,12 @@ def result_buttons(job_id: str, is_audio: bool, *, owner_only: bool = False) -> 
             rows.append([("Караоке (голос+инструментал)", "vtest:open")])
             rows.append([("Распознать текст", "a2t:open")])
         return keyboard(rows)
-    return keyboard([[ ("Скачать заново", f"again:{job_id}") ],
-                     [("Извлечь аудио", f"audio:{job_id}") ],
-                     [("Редактировать видео", f"videoedit:{job_id}")]])
+    rows = [[("Скачать заново", f"again:{job_id}")],
+            [("Извлечь аудио", f"audio:{job_id}")],
+            [("Редактировать видео", f"videoedit:{job_id}")]]
+    if owner_only:
+        rows.append([("Распознать текст из видео", "a2t:open")])
+    return keyboard(rows)
 
 
 def is_owner(user_id: int | None) -> bool:
@@ -2650,13 +2653,19 @@ async def process_job(job_id: str) -> None:
                                            parse_mode="HTML", duration=duration,
                                            width=video_stream.get("width"), height=video_stream.get("height"),
                                            thumbnail=thumb_file,
-                                           reply_markup=result_buttons(job_id, False), request_timeout=7200)
+                                           reply_markup=result_buttons(job_id, False, owner_only=(
+                                               row["owner_id"] == OWNER_ID and
+                                               (row["requester_id"] or row["owner_id"]) == OWNER_ID)),
+                                           request_timeout=7200)
             file_id = message.video.file_id if message.video else None
         except Exception as exc:
             log.warning("Video send failed for %s: %s", job_id, type(exc).__name__)
             progress_state[job_id]["uploaded"] = 0
             message = await bot.send_document(row["owner_id"], ProgressInputFile(path, job_id), caption=caption,
-                                              parse_mode="HTML", reply_markup=result_buttons(job_id, False), request_timeout=7200)
+                                              parse_mode="HTML", reply_markup=result_buttons(
+                                                  job_id, False, owner_only=(row["owner_id"] == OWNER_ID and
+                                                  (row["requester_id"] or row["owner_id"]) == OWNER_ID)),
+                                              request_timeout=7200)
             file_id = message.document.file_id if message.document else None
     uploaded = int(time.time())
     storage.update(job_id, status="sent", file_id=file_id, result_message_id=message.message_id,

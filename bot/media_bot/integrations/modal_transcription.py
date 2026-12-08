@@ -22,20 +22,43 @@ from .modal_vocals import AUDIO_EXTENSIONS, audio_duration, VocalTestError
 
 LANGUAGES = {'ru': 'Русский', 'en': 'Английский', 'tt': 'Татарский', 'auto': 'Автоопределение'}
 MAX_BYTES = 50 * 1024**2
+MAX_VIDEO_BYTES = 500 * 1024**2
+VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.mov', '.mkv', '.webm', '.avi'}
 TTL = 7200
 log = logging.getLogger(__name__)
 
 
 def attachment(message: Message | None):
     if message is None or message.video or message.video_note:
-        return None
+        return message.video if message and message.video else None
     if message.audio or message.voice:
         return message.audio or message.voice
     document = message.document
     if document and (Path(document.file_name or '').suffix.lower() in AUDIO_EXTENSIONS
-                     or (document.mime_type or '').startswith('audio/')):
+                     or (document.mime_type or '').startswith('audio/')
+                     or Path(document.file_name or '').suffix.lower() in VIDEO_EXTENSIONS
+                     or (document.mime_type or '').startswith('video/')):
         return document
     return None
+
+
+async def extract_video_audio(source: Path, target: Path) -> None:
+    process = await asyncio.create_subprocess_exec(
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', str(source),
+        '-vn', '-ac', '1', '-ar', '16000', '-threads', '1', '-c:a', 'libmp3lame',
+        '-b:a', '64k', str(target),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        await asyncio.wait_for(process.wait(), timeout=300)
+    except BaseException:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
+    if process.returncode or not target.is_file() or target.stat().st_size == 0:
+        raise ModalRequestError('В видео не удалось извлечь звуковую дорожку.')
+    if target.stat().st_size > MAX_BYTES:
+        raise ModalRequestError('Извлечённая аудиодорожка превышает лимит 50 МБ.')
 
 
 def card_markup(key: str, language: str, choosing: bool = False) -> InlineKeyboardMarkup:
@@ -132,13 +155,20 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
             await message.answer('Пришлите аудиофайл или голосовое сообщение. Также можно добавить '
                                  '/v2t или /a2t в подпись к файлу либо ответить этой командой на аудио.')
             return
-        if not item.file_size or not 0 < item.file_size <= MAX_BYTES:
-            await message.answer('Пришлите непустое аудио до 50 МБ и длительностью до 30 минут.')
+        is_video = bool(source.video or (source.document and (
+            Path(source.document.file_name or '').suffix.lower() in VIDEO_EXTENSIONS
+            or (source.document.mime_type or '').startswith('video/'))))
+        max_size = MAX_VIDEO_BYTES if is_video else MAX_BYTES
+        if not item.file_size or not 0 < item.file_size <= max_size:
+            limit = '500 МБ для видео' if is_video else '50 МБ для аудио'
+            await message.answer(f'Пришлите непустой файл до {limit} и длительностью до 30 минут.')
             return
         await show_source_card(message, item.file_id,
-                               str(getattr(item, 'file_name', None) or 'Запись диктофона')[:120],
+                               str(getattr(item, 'file_name', None)
+                                   or ((source.caption or '').splitlines()[0] if is_video else 'Запись диктофона'))[:120],
                                getattr(source, 'message_id', None),
-                               'voice' if getattr(source, 'voice', None) else 'audio' if getattr(source, 'audio', None) else 'document')
+                               'video' if is_video else 'voice' if getattr(source, 'voice', None)
+                               else 'audio' if getattr(source, 'audio', None) else 'document')
 
     async def show_source_card(message: Message, file_id: str, title: str,
                                source_message_id: int | None, source_kind: str = 'audio') -> None:
@@ -153,7 +183,8 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
         save(key, {'file_id': file_id, 'title': title, 'language': 'ru',
                    'expires_at': time.time() + TTL, 'state': 'ready',
                    'source_message_id': source_message_id, 'source_kind': source_kind})
-        await message.answer(f'Аудио: {title}\nРаспознавание текста · до 30 минут\nОбработка: ИИ-модель Whisper large-v3-turbo',
+        label = 'Видео' if source_kind == 'video' else 'Аудио'
+        await message.answer(f'{label}: {title}\nРаспознавание текста · до 30 минут\nОбработка: ИИ-модель Whisper large-v3-turbo',
                              parse_mode=None, reply_markup=card_markup(key, 'ru'),
                              reply_parameters=ReplyParameters(message_id=source_message_id))
 
@@ -252,19 +283,31 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                 active_tasks[key] = task
             try:
                 with tempfile.TemporaryDirectory(prefix='processing-', dir=root) as directory:
-                    source = Path(directory) / 'recording.audio'
-                    await bot.download(card['file_id'], destination=source, timeout=180)
-                    if not 0 < source.stat().st_size <= MAX_BYTES:
-                        raise ModalRequestError('Аудиофайл пустой или превышает 50 МБ.')
+                    is_video = card.get('source_kind') == 'video'
+                    source = Path(directory) / ('recording.mp4' if is_video else 'recording.audio')
+                    await bot.download(card['file_id'], destination=source, timeout=600 if is_video else 180)
+                    max_size = MAX_VIDEO_BYTES if is_video else MAX_BYTES
+                    if not 0 < source.stat().st_size <= max_size:
+                        raise ModalRequestError('Файл пустой или превышает допустимый размер.')
                     duration = await audio_duration(source)
                     if duration > 1800:
                         raise ModalRequestError('В первом выпуске доступны записи до 30 минут.')
+                    audio_source = source
+                    if is_video:
+                        await status.edit_text('2/4. Извлекаю аудиодорожку из видео…',
+                                               reply_markup=progress_markup(key))
+                        audio_source = Path(directory) / 'recording.mp3'
+                        await extract_video_audio(source, audio_source)
+                    else:
+                        await status.edit_text('2/4. Подготавливаю аудиофайл…',
+                                               reply_markup=progress_markup(key))
                     started = time.monotonic()
                     progress_state: dict[str, float | int | None] = {
                         'percent': 0, 'processed_seconds': 0.0, 'remaining_seconds': None}
                     progress_edit_lock = asyncio.Lock()
+                    duration = await audio_duration(audio_source)
                     await status.edit_text(
-                        '2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь…\n'
+                        '3/4. ИИ-модель Whisper large-v3-turbo распознаёт речь…\n'
                         f'{progress_bar(0)}\nОбработано: 00:00 / {format_time(duration)}\n'
                         'Прошло: 0:00\nОставшееся время уточняется…',
                         reply_markup=progress_markup(key))
@@ -283,7 +326,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                         elapsed = max(0, int(time.monotonic() - started))
                         async with progress_edit_lock:
                             await status.edit_text(
-                                '2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь\n'
+                                '3/4. ИИ-модель Whisper large-v3-turbo распознаёт речь\n'
                                 f'{progress_bar(percent)}\n'
                                 f'Обработано: {format_time(min(processed, duration))} / {format_time(duration)}\n'
                                 f'Прошло: {elapsed // 60}:{elapsed % 60:02d}\n{estimate}',
@@ -319,13 +362,13 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
 
                     heartbeat = asyncio.create_task(progress_heartbeat())
                     try:
-                        payload = await upload_audio(source, url, token,
+                        payload = await upload_audio(audio_source, url, token,
                                                      fields={'language': card['language'], 'stream': 'true'},
                                                      max_bytes=8 * 1024**2, timeout=720, on_event=progress)
                     finally:
                         heartbeat.cancel()
                         await asyncio.gather(heartbeat, return_exceptions=True)
-                    await status.edit_text(f'3/3. Готово\n{progress_bar(100)}\nГотовлю текст и файл TXT…',
+                    await status.edit_text(f'4/4. Готово\n{progress_bar(100)}\nГотовлю текст и файл TXT…',
                                            reply_markup=None)
                     result = json.loads(payload)
                     raw_text = result.get('text')
