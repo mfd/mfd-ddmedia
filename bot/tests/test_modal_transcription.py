@@ -195,12 +195,10 @@ class TimestampTests(unittest.TestCase):
 
 
 class BillingTests(unittest.TestCase):
-    def test_exact_costs_and_unknown_balance_are_distinguished(self):
+    def test_metered_cost_and_remaining_budget(self):
         text = format_summary({'metered_cost':'0.0421', 'billed_cost':'0'})
         self.assertIn('$0.0421', text)
-        self.assertIn('$0.0000', text)
-        self.assertNotIn('$29.', text)
-        self.assertIn('Остаток кредитов: доступен в кабинете', text)
+        self.assertIn('Остаток: $29.96', text)
 
     def test_missing_or_invalid_cost_is_unavailable_not_zero(self):
         for payload in [{}, {'metered_cost':'NaN','billed_cost':'0'}, {'metered_cost':'-1','billed_cost':'0'}]:

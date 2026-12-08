@@ -21,7 +21,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity, ReplyParameters
+from aiogram.types import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeChat, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageEntity, ReplyParameters
 
 from .i18n import tr
 from .integrations.modal_billing import billing_status
@@ -75,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.80"
+SCRIPT_VERSION = "2026.12.08.11.90"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -911,6 +911,8 @@ def source_label(url: str) -> str:
         return "Instagram"
     if host in {"youtube.com", "youtu.be", "youtube-nocookie.com"} or host.endswith(".youtube.com"):
         return "YouTube"
+    if host == "kinescope.io" or host.endswith(".kinescope.io"):
+        return "Kinescope"
     if host in {"music.yandex.ru", "music.yandex.com"}:
         return "Яндекс Музыка"
     if host in {"soundcloud.com", "on.soundcloud.com"}:
@@ -1299,7 +1301,8 @@ async def admin_command(message: Message) -> None:
     if message.chat.type != "private" or not message.from_user or not is_owner(message.from_user.id):
         return
     language = storage.settings(message.from_user.id)["language"]
-    await message.answer(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n{await billing_status(Path(__file__).resolve().parents[2])}",
+    await message.answer(html.escape(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n") + await billing_status(Path(__file__).resolve().parents[2]),
+                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
                          reply_markup=admin_buttons(language))
 
 
@@ -1312,7 +1315,8 @@ async def admin_callback(query: CallbackQuery) -> None:
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     if action == "back":
-        await query.message.edit_text(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n{await billing_status(Path(__file__).resolve().parents[2])}",
+        await query.message.edit_text(html.escape(f"{tr(language, 'admin_panel_heading')}\n\n{runtime_status(language)}\n{resource_status(language)}\n\n") + await billing_status(Path(__file__).resolve().parents[2]),
+                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
                                       reply_markup=admin_buttons(language))
     elif action == "bugs":
         filter_name = parts[2] if len(parts) > 2 and parts[2] in {"active", "closed", "all"} else "active"
@@ -2387,7 +2391,9 @@ async def audio_button(query: CallbackQuery) -> None:
     if storage.queued_count() >= MAX_QUEUE_LENGTH:
         await query.answer("Очередь заполнена. Попробуйте позже.", show_alert=True)
         return
-    new_id = storage.add_job(row["owner_id"], row["url"], row["title"], json.loads(row["metadata"]),
+    metadata = json.loads(row["metadata"])
+    metadata["_extracted_audio"] = True
+    new_id = storage.add_job(row["owner_id"], row["url"], row["title"], metadata,
                              "audio:m4a", 0, requester_id=row["requester_id"])
     await change_status(new_id, "Извлекаю аудио…", force=True)
     queue_event.set()
@@ -2622,12 +2628,14 @@ async def process_job(job_id: str) -> None:
     media = ProgressInputFile(path, job_id)
     if is_audio:
         audio_info = json.loads(row["metadata"])
+        owner_audio = is_owner(row["owner_id"]) and is_owner(row["requester_id"] or row["owner_id"])
+        extracted_actions = owner_audio and audio_info.get("_extracted_audio")
         tag_values = audio_tag_values(audio_info, row["title"])
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
                                        performer=tag_values["artist"][:64] or None,
                                        title=tag_values["title"][:64],
-                                       reply_markup=result_buttons(job_id, True, owner_only=(row["owner_id"] == OWNER_ID
-                                           and (row["requester_id"] or row["owner_id"]) == OWNER_ID)), request_timeout=7200)
+                                       reply_markup=result_buttons(job_id, True, owner_only=owner_audio and not extracted_actions),
+                                       request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
     else:
         video_info = await asyncio.to_thread(subprocess.run,
@@ -2678,6 +2686,18 @@ async def process_job(job_id: str) -> None:
     uploaded = int(time.time())
     storage.update(job_id, status="sent", file_id=file_id, result_message_id=message.message_id,
                    uploaded_at=uploaded, delete_after=uploaded + LINK_TTL)
+    if is_audio and extracted_actions:
+        try:
+            await message.answer(
+                "Что сделать с аудио?",
+                reply_parameters=ReplyParameters(message_id=message.message_id),
+                reply_markup=keyboard([
+                    [("Караоке (голос+инструментал)", "vtest:open")],
+                    [("Распознать текст", "a2t:open")],
+                ]),
+            )
+        except Exception as exc:
+            log.warning("Could not send extracted audio actions: %s", type(exc).__name__)
     try:
         source_request_id = json.loads(row["metadata"]).get("_source_request_message_id")
         if row["owner_id"] < 0 and isinstance(source_request_id, int):
@@ -3019,9 +3039,7 @@ async def main() -> None:
                  BotCommand(command="dd", description="Скачать видео по ссылке"),
                  BotCommand(command="status", description="Состояние сервера и очереди"),
                  BotCommand(command="admin", description="Панель администратора"),
-                 BotCommand(command="v2t", description="Транскрибировать аудио"),
-                 BotCommand(command="a2t", description="Транскрибировать аудио"),
-                 BotCommand(command="vocaltest", description="Тест Modal: ответьте на аудио"),
+                 BotCommand(command="v2t", description="Распознать текст из аудио или видео"),
                  BotCommand(command="help", description="Справка"),
                  BotCommand(command="cancel", description="Отменить текущую задачу")],
                 scope=BotCommandScopeChat(chat_id=OWNER_ID),

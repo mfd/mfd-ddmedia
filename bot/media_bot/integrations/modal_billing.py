@@ -1,9 +1,11 @@
-"""Admin-only actual Modal billing summary; unavailable data is never estimated."""
+"""Admin-only Modal usage and calculated remaining monthly budget."""
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -12,28 +14,21 @@ _lock = asyncio.Lock()
 
 
 def format_summary(payload: dict) -> str:
-    def amount(key: str) -> str:
-        value = Decimal(str(payload[key]))
-        if not value.is_finite() or value < 0:
-            raise ValueError('Invalid billing amount')
-        return f'${value:.4f}'
     try:
-        metered = amount('metered_cost')
-        billed = amount('billed_cost')
+        metered = Decimal(str(payload['metered_cost']))
+        if not metered.is_finite() or metered < 0:
+            raise ValueError('Invalid billing amount')
     except (KeyError, ValueError, InvalidOperation):
         return 'Modal: баланс и расход недоступны через API.'
-    credits = ''
-    try:
-        used = -Decimal(str(payload.get('adjustments', {})['credits']))
-        if used.is_finite() and used >= 0:
-            credits = f'Списано кредитов: ${used:.4f}\n'
-    except (KeyError, TypeError, InvalidOperation):
-        pass
-    # Summary reports consumption/adjustments, not remaining promotional credits.
-    return (f'Modal · текущий месяц:\nРасход вычислений и сервисов: {metered}\n'
-            f'К оплате с учётом корректировок: {billed}\n'
-            + credits +
-            'Остаток кредитов: доступен в кабинете Modal.')
+    budget = Decimal('30')
+    remaining = max(Decimal(0), budget - metered)
+    today = datetime.now(ZoneInfo('Asia/Yekaterinburg'))
+    return (
+        f'<b>AI-models@Modal:</b>\n01-{today:%d.%m.%Y}\n'
+        f'Расход вычислений и сервисов: ${metered:.4f} из ${budget}\n'
+        f'Остаток: ${remaining:.2f}\n'
+        '<a href="https://modal.com/settings/adobaspam2/usage">Usage &amp; billing</a>'
+    )
 
 
 async def billing_status(project_root: Path) -> str:
@@ -62,5 +57,5 @@ async def billing_status(project_root: Path) -> str:
             if process is not None and process.returncode is None:
                 process.kill()
                 await process.wait()
-        _cache = (result + '\nДанные Modal могут обновляться с задержкой.', time.monotonic() + 300)
+        _cache = (result, time.monotonic() + 300)
         return _cache[0]
