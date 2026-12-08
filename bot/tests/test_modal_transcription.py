@@ -57,6 +57,26 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(modal_http.ModalRequestError, 'HTTP 401'):
             await self.request([Response(401)])
 
+    async def test_real_progress_events_and_result_survive_split_chunks(self):
+        chunks = [b'{"type":"pro', b'gress","percent":25,"remaining_seconds":12}\n',
+                  b'{"type":"result","data":{"text":"ready"}}\n']
+        class Content:
+            async def iter_chunked(self, size):
+                for chunk in chunks:
+                    yield chunk
+        progress = AsyncMock()
+        payload = await modal_http.read_progress_stream(Content(), progress, 1024)
+        self.assertEqual(json.loads(payload)['text'], 'ready')
+        self.assertEqual(progress.await_args.args[0]['percent'], 25)
+        self.assertEqual(progress.await_args.args[0]['remaining_seconds'], 12)
+
+    async def test_progress_disconnect_does_not_become_empty_success(self):
+        class Content:
+            async def iter_chunked(self, size):
+                yield b'{"type":"progress","percent":25}\n'
+        with self.assertRaisesRegex(modal_http.ModalRequestError,'прервалось'):
+            await modal_http.read_progress_stream(Content(), AsyncMock(), 1024)
+
 
 class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
     def message(self, user=1, **kwargs):
@@ -136,12 +156,26 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
                 await router.callback_query.handlers[0].callback(query, SimpleNamespace(download=AsyncMock(side_effect=download)))
                 await router.callback_query.handlers[0].callback(query, SimpleNamespace())
             upload.assert_awaited_once()
-            self.assertEqual(upload.await_args.kwargs['fields'], {'language':'ru'})
+            self.assertEqual(upload.await_args.kwargs['fields'], {'language':'ru', 'stream':'true'})
             message.answer_document.assert_awaited_once()
             self.assertEqual(message.answer_document.await_args.args[0].data.decode(), 'Тест <речи>')
             self.assertIn('&lt;речи&gt;', status.edit_text.await_args.args[0])
             self.assertEqual(json.loads(path.read_text())['state'], 'done')
             self.assertEqual(list((root / 'transcription').glob('processing-*')), [])
+
+
+class TimestampTests(unittest.TestCase):
+    def test_txt_preserves_model_segment_times(self):
+        result = {'text': 'one two', 'segments': [
+            {'start': 12.3, 'end': 18.9, 'text': 'Первая реплика'},
+            {'start': 3661.0, 'end': 3665.2, 'text': 'Вторая реплика'}]}
+        self.assertEqual(module.transcript_with_timestamps(result),
+                         '00:12 - Первая реплика\n01:01:01 - Вторая реплика')
+
+    def test_filename_starts_with_source_audio_name(self):
+        self.assertEqual(module.transcript_filename('Запись 001.m4a'), 'Запись 001_transcript.txt')
+        self.assertEqual(module.transcript_filename('../sample.wav'), 'sample_transcript.txt')
+        self.assertEqual(module.transcript_filename('a'*300+'.mp3'), 'a'*200+'_transcript.txt')
 
 
 class BillingTests(unittest.TestCase):

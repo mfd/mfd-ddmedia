@@ -81,7 +81,7 @@ export MODAL_VOCAL_URL="https://<URL-из-modal-deploy>"
 export MODAL_VOCAL_TOKEN="<твой_токен>"
 
 curl --fail-with-body --show-error \
-  --connect-timeout 30 --max-time 360 \
+  --location --connect-timeout 30 --max-time 720 \
   -H "Authorization: Bearer ${MODAL_VOCAL_TOKEN}" \
   -F "file=@test.mp3" \
   "${MODAL_VOCAL_URL}" \
@@ -166,4 +166,4 @@ Modal может создать дополнительные контейнер�
 
 ## Распознавание речи
 
-Отдельный воркер и команды `/v2t` / `/a2t`: [инструкция](TRANSCRIPTION.md). Воркер развёрнут, английский smoke-тест и проверки авторизации выполнены. Интеграция бота — версия 2026.12.08.11.30.
+Отдельный воркер и команды `/v2t` / `/a2t`: [инструкция](TRANSCRIPTION.md). Воркер развёрнут, английский smoke-тест и проверки авторизации выполнены. Интеграция бота — версия 2026.12.08.11.40.

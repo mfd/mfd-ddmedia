@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hmac
 import logging
+import json
+import time
 import os
 import subprocess
 import tempfile
@@ -31,6 +33,7 @@ image = (
 )
 with image.imports():
     from fastapi import File, Form, Header, HTTPException, UploadFile
+    from fastapi.responses import Response, JSONResponse, StreamingResponse
 
 app = modal.App('mfd-ddmedia-transcriber')
 
@@ -51,46 +54,83 @@ class Transcriber:
 
     @modal.fastapi_endpoint(method='POST')
     def transcribe(self, file: UploadFile = File(...), language: str = Form('ru'),
-                   authorization: str | None = Header(None)) -> dict:
+                   stream: bool = Form(False), authorization: str | None = Header(None)) -> Response:
+        temporary = tempfile.TemporaryDirectory(prefix='transcribe-')
+        source = Path(temporary.name) / 'input.audio'
         try:
             if not hmac.compare_digest((authorization or '').encode(), self.authorization):
                 raise HTTPException(401, 'Unauthorized', headers={'WWW-Authenticate': 'Bearer'})
             if language not in LANGUAGES:
                 raise HTTPException(400, 'Unsupported language')
-            with self.lock, tempfile.TemporaryDirectory(prefix='transcribe-') as directory:
-                source = Path(directory) / 'input.audio'
-                size = 0
-                with source.open('wb') as output:
-                    while chunk := file.file.read(1024 * 1024):
-                        size += len(chunk)
-                        if size > MAX_BYTES:
-                            raise HTTPException(413, 'Audio exceeds 50 MiB')
-                        output.write(chunk)
-                if not size:
-                    raise HTTPException(400, 'Audio file is empty')
-                probe = subprocess.run(
-                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                     '-of', 'default=noprint_wrappers=1:nokey=1', str(source)],
-                    capture_output=True, timeout=30, check=False)
-                try:
-                    duration = float(probe.stdout)
-                    if probe.returncode or not 0 < duration <= MAX_SECONDS:
-                        raise ValueError
-                except ValueError:
-                    raise HTTPException(400, 'Unreadable audio or duration exceeds 30 minutes')
-                segments, info = self.model.transcribe(
-                    str(source), language=None if language == 'auto' else language,
-                    task='transcribe', beam_size=5, vad_filter=True,
-                    condition_on_previous_text=False)
-                result = [{'start': segment.start, 'end': segment.end, 'text': segment.text.strip()}
-                          for segment in segments]
-                return {'text': '\n'.join(part['text'] for part in result if part['text']),
-                        'language': info.language, 'duration': duration, 'segments': result}
-        except HTTPException:
+            size = 0
+            with source.open('wb') as output:
+                while chunk := file.file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise HTTPException(413, 'Audio exceeds 50 MiB')
+                    output.write(chunk)
+            if not size:
+                raise HTTPException(400, 'Audio file is empty')
+            probe = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', str(source)],
+                capture_output=True, timeout=30, check=False)
+            try:
+                duration = float(probe.stdout)
+                if probe.returncode or not 0 < duration <= MAX_SECONDS:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(400, 'Unreadable audio or duration exceeds 30 minutes')
+        except BaseException:
+            temporary.cleanup()
             raise
-        except Exception as error:
-            # Never log audio, transcript, credentials or uploaded filename.
-            logging.getLogger(__name__).exception('Transcription failed: %s', type(error).__name__)
-            raise HTTPException(500, 'Transcription failed') from None
         finally:
             file.file.close()
+
+        def events():
+            try:
+                with self.lock:
+                    started = time.monotonic()
+                    yield {'type': 'progress', 'percent': 0, 'processed_seconds': 0,
+                           'duration': duration, 'remaining_seconds': None}
+                    segments, info = self.model.transcribe(
+                        str(source), language=None if language == 'auto' else language,
+                        task='transcribe', beam_size=5, vad_filter=True,
+                        condition_on_previous_text=False)
+                    result = []
+                    processed = 0.0
+                    for segment in segments:
+                        result.append({'start': segment.start, 'end': segment.end, 'text': segment.text.strip()})
+                        processed = min(duration, max(processed, float(segment.end)))
+                        elapsed = time.monotonic() - started
+                        remaining = elapsed * (duration - processed) / processed if processed > 0 else None
+                        yield {'type': 'progress', 'percent': min(99, int(processed / duration * 100)),
+                               'processed_seconds': processed, 'duration': duration,
+                               'remaining_seconds': remaining}
+                    yield {'type': 'result', 'data': {
+                        'text': '\n'.join(part['text'] for part in result if part['text']),
+                        'language': info.language, 'duration': duration, 'segments': result}}
+            except Exception as error:
+                logging.getLogger(__name__).exception('Transcription failed: %s', type(error).__name__)
+                yield {'type': 'error', 'message': 'Transcription failed'}
+            finally:
+                temporary.cleanup()
+
+        def encoded_events():
+            iterator = events()
+            try:
+                for event in iterator:
+                    yield (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
+            finally:
+                iterator.close()
+
+        if stream:
+            # Progress shares this inference request; no polling GPU functions.
+            return StreamingResponse(encoded_events(), media_type='application/x-ndjson',
+                                     headers={'Cache-Control': 'no-store'})
+        for event in events():
+            if event['type'] == 'result':
+                return JSONResponse(event['data'], headers={'Cache-Control': 'no-store'})
+            if event['type'] == 'error':
+                raise HTTPException(500, 'Transcription failed')
+        raise HTTPException(500, 'Transcription returned no result')

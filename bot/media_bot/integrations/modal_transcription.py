@@ -5,6 +5,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 import os
 import secrets
 import tempfile
@@ -46,6 +47,34 @@ def card_markup(key: str, language: str, choosing: bool = False) -> InlineKeyboa
                      for code, label in LANGUAGES.items()])
     rows.append([InlineKeyboardButton(text='← Назад', callback_data='menu:home')])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def transcript_with_timestamps(result: dict) -> str:
+    def stamp(value: float) -> str:
+        seconds = max(0, int(value))
+        return (f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
+                if seconds >= 3600 else f'{seconds // 60:02d}:{seconds % 60:02d}')
+    lines = []
+    for segment in result.get('segments') or []:
+        try:
+            start, end = float(segment['start']), float(segment['end'])
+            text = str(segment['text']).strip()
+            if not (0 <= start <= end < 86400) or not text:
+                continue
+            lines.append(f'{stamp(start)} - {text}')
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return '\n'.join(lines) if lines else str(result.get('text') or '')
+
+
+def transcript_filename(title: str) -> str:
+    name = str(title).replace('\\', '/').rsplit('/', 1)[-1]
+    if Path(name).suffix.lower() in AUDIO_EXTENSIONS:
+        name = Path(name).stem
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip('. ')
+    while len(name.encode('utf-8')) > 200:
+        name = name[:-1]
+    return (name or 'audio') + '_transcript.txt'
 
 
 def create_router(owner_id: int, data_dir: Path) -> Router:
@@ -180,13 +209,35 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                     if await audio_duration(source) > 1800:
                         raise ModalRequestError('В первом выпуске доступны записи до 30 минут.')
                     await status.edit_text('2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь…\nПервый запуск может занять несколько минут.')
-                    payload = await upload_audio(source, url, token, fields={'language': card['language']},
-                                                 max_bytes=8 * 1024**2, timeout=720)
-                    await status.edit_text('3/3. Готовлю текст и файл TXT…')
+                    last_update = 0.0
+                    async def progress(event: dict) -> None:
+                        nonlocal last_update
+                        now = time.monotonic()
+                        if last_update and now - last_update < 5:
+                            return
+                        percent = max(0, min(99, int(event.get('percent', 0))))
+                        remaining = event.get('remaining_seconds')
+                        if isinstance(remaining, (int, float)) and 0 <= remaining < 86400:
+                            seconds = max(1, int(remaining))
+                            estimate = f'Осталось примерно: {seconds // 60:02d}:{seconds % 60:02d}'
+                        else:
+                            estimate = 'Оставшееся время уточняется…'
+                        last_update = now
+                        try:
+                            await status.edit_text(
+                                '2/3. ИИ-модель Whisper large-v3-turbo распознаёт речь\n'
+                                f'Обработано: {percent}%\n{estimate}')
+                        except Exception as error:
+                            log.warning('Could not update transcription progress: %s', type(error).__name__)
+                    payload = await upload_audio(source, url, token,
+                                                 fields={'language': card['language'], 'stream': 'true'},
+                                                 max_bytes=8 * 1024**2, timeout=720, on_event=progress)
+                    await status.edit_text('3/3. Обработано: 100%. Готовлю текст и файл TXT…')
                     result = json.loads(payload)
-                    text = result.get('text')
-                    if not isinstance(text, str):
+                    raw_text = result.get('text')
+                    if not isinstance(raw_text, str):
                         raise ModalRequestError('Modal вернул некорректный результат.')
+                    text = transcript_with_timestamps(result)
                     if not text.strip():
                         await status.edit_text('Речь не обнаружена. Попробуйте другой язык или запись.')
                     else:
@@ -196,7 +247,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                         await status.edit_text(f'Язык: {html.escape(str(language))}\n\n{html.escape(excerpt)}',
                                                parse_mode='HTML')
                         await query.message.answer_document(
-                            BufferedInputFile(text.encode('utf-8'), filename='transcript.txt'),
+                            BufferedInputFile(text.encode('utf-8'), filename=transcript_filename(card['title'])),
                             caption='Транскрипция аудио', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                 InlineKeyboardButton(text='← Назад', callback_data='menu:home')]]))
                 card['state'] = 'done'
