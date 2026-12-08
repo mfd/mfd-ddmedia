@@ -166,7 +166,8 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
                 destination.write_bytes(b'audio')
             with patch.dict('os.environ', {'MODAL_TRANSCRIBE_URL':'https://test.modal.run/', 'MODAL_TRANSCRIBE_TOKEN':'fixture'}), \
                  patch.object(module, 'audio_duration', AsyncMock(return_value=12)), \
-                 patch.object(module, 'upload_audio', AsyncMock(return_value=json.dumps({'text':'Тест <речи>', 'language':'ru'}).encode())) as upload:
+                 patch.object(module, 'upload_audio', AsyncMock(return_value=json.dumps({'text':'Тест <речи>', 'language':'ru', 'segments': [
+                     {'start': 0, 'end': 2, 'text': 'Тест <речи>'}]}).encode())) as upload:
                 await router.callback_query.handlers[0].callback(query, SimpleNamespace(download=AsyncMock(side_effect=download)))
                 await router.callback_query.handlers[0].callback(query, SimpleNamespace())
             upload.assert_awaited_once()
@@ -174,7 +175,8 @@ class TranscriptionTests(unittest.IsolatedAsyncioTestCase):
             message.answer_document.assert_awaited_once()
             self.assertEqual(message.answer.await_args.kwargs['reply_parameters'].message_id,201)
             self.assertEqual(message.answer_document.await_args.kwargs['reply_parameters'].message_id,201)
-            self.assertEqual(message.answer_document.await_args.args[0].data.decode(), 'Тест <речи>')
+            self.assertEqual(message.answer_document.await_args.args[0].data.decode(),
+                             '1\n00:00:00,000 --> 00:00:02,000\nТест <речи>\n\n')
             self.assertIn('&lt;речи&gt;', status.edit_text.await_args.args[0])
             self.assertEqual(json.loads(path.read_text())['state'], 'done')
             self.assertEqual(list((root / 'transcription').glob('processing-*')), [])
@@ -189,9 +191,9 @@ class TimestampTests(unittest.TestCase):
                          '00:12 - Первая реплика\n01:01:01 - Вторая реплика')
 
     def test_filename_starts_with_source_audio_name(self):
-        self.assertEqual(module.transcript_filename('Запись 001.m4a'), 'Запись 001_transcript.txt')
-        self.assertEqual(module.transcript_filename('../sample.wav'), 'sample_transcript.txt')
-        self.assertEqual(module.transcript_filename('a'*300+'.mp3'), 'a'*200+'_transcript.txt')
+        self.assertEqual(module.transcript_filename('Запись 001.m4a'), 'Запись 001_transcript.srt')
+        self.assertEqual(module.transcript_filename('../sample.wav'), 'sample_transcript.srt')
+        self.assertEqual(module.transcript_filename('a'*300+'.mp3'), 'a'*200+'_transcript.srt')
 
 
 class BillingTests(unittest.TestCase):

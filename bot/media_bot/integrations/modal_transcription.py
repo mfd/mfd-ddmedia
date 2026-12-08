@@ -1,4 +1,4 @@
-"""Private admin pilot: recorder audio -> language card -> Modal -> text/TXT."""
+"""Private admin pilot: recorder audio -> language card -> Modal -> text/SRT."""
 from __future__ import annotations
 
 import asyncio
@@ -96,32 +96,41 @@ def format_time(seconds: float) -> str:
             if seconds >= 3600 else f'{seconds // 60:02d}:{seconds % 60:02d}')
 
 
-def transcript_with_timestamps(result: dict, offset: int = 0) -> str:
-    def stamp(value: float) -> str:
-        seconds = max(0, int(value))
-        return (f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
-                if seconds >= 3600 else f'{seconds // 60:02d}:{seconds % 60:02d}')
-    lines = []
+def timed_segments(result: dict, offset: int = 0):
     for segment in result.get('segments') or []:
         try:
             start, end = float(segment['start']), float(segment['end'])
             text = str(segment['text']).strip()
-            if not (0 <= start <= end < 86400) or not text:
-                continue
-            lines.append(f'{stamp(start + offset)} - {text}')
+            if 0 <= start <= end < 86400 and text:
+                yield start + offset, end + offset, text
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+
+
+def transcript_with_timestamps(result: dict, offset: int = 0) -> str:
+    lines = [f'{format_time(start)} - {text}' for start, _, text in timed_segments(result, offset)]
     return '\n'.join(lines) if lines else str(result.get('text') or '')
+
+
+def subtitle_file(segments: list[tuple[float, float, str]]) -> str:
+    def timecode(value: float) -> str:
+        seconds, milliseconds = divmod(round(value * 1000), 1000)
+        return f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d},{milliseconds:03d}'
+
+    return ''.join(
+        f'{index}\n{timecode(start)} --> {timecode(end)}\n{" ".join(text.split())}\n\n'
+        for index, (start, end, text) in enumerate(segments, 1)
+    )
 
 
 def transcript_filename(title: str) -> str:
     name = str(title).replace('\\', '/').rsplit('/', 1)[-1]
-    if Path(name).suffix.lower() in AUDIO_EXTENSIONS:
+    if Path(name).suffix.lower() in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
         name = Path(name).stem
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip('. ')
     while len(name.encode('utf-8')) > 200:
         name = name[:-1]
-    return (name or 'audio') + '_transcript.txt'
+    return (name or 'audio') + '_transcript.srt'
 
 
 def create_router(owner_id: int, data_dir: Path) -> Router:
@@ -376,6 +385,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
 
                     heartbeat = asyncio.create_task(progress_heartbeat())
                     transcripts: list[str] = []
+                    subtitles: list[tuple[float, float, str]] = []
                     detected_language = card['language']
                     try:
                         for offset in range(0, max(1, duration), CHUNK_DURATION):
@@ -404,6 +414,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                             result = json.loads(payload)
                             if not isinstance(result.get('text'), str):
                                 raise ModalRequestError('Modal вернул некорректный результат.')
+                            subtitles.extend(timed_segments(result, offset))
                             transcript = transcript_with_timestamps(result, offset)
                             if transcript.strip():
                                 if not transcripts:
@@ -414,7 +425,7 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                     finally:
                         heartbeat.cancel()
                         await asyncio.gather(heartbeat, return_exceptions=True)
-                    await status.edit_text(f'4/4. Готово\n{progress_bar(100)}\nГотовлю текст и файл TXT…',
+                    await status.edit_text(f'4/4. Готово\n{progress_bar(100)}\nГотовлю текст и субтитры SRT…',
                                            reply_markup=None)
                     text = '\n'.join(transcripts)
                     if not text.strip():
@@ -435,11 +446,11 @@ def create_router(owner_id: int, data_dir: Path) -> Router:
                             else:
                                 await query.message.answer(html.escape(chunk), parse_mode="HTML",
                                                            reply_parameters=reply)
-                        await query.message.answer_document(
-                            BufferedInputFile(text.encode('utf-8'), filename=transcript_filename(card['title'])),
-                            caption='Транскрипция аудио', reply_parameters=reply, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                InlineKeyboardButton(text='← Назад', callback_data='menu:home')]])
-                            if query.message.chat.type == 'private' else None)
+                        if subtitles:
+                            await query.message.answer_document(
+                                BufferedInputFile(subtitle_file(subtitles).encode('utf-8'),
+                                                  filename=transcript_filename(card['title'])),
+                                caption='Субтитры SRT', reply_parameters=reply)
                 card['state'] = 'done'
             except asyncio.CancelledError:
                 card['state'] = 'ready'
