@@ -75,7 +75,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.92"
+SCRIPT_VERSION = "2026.12.08.11.93"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -2392,7 +2392,6 @@ async def audio_button(query: CallbackQuery) -> None:
         await query.answer("Очередь заполнена. Попробуйте позже.", show_alert=True)
         return
     metadata = json.loads(row["metadata"])
-    metadata["_extracted_audio"] = True
     new_id = storage.add_job(row["owner_id"], row["url"], row["title"], metadata,
                              "audio:m4a", 0, requester_id=row["requester_id"])
     await change_status(new_id, "Извлекаю аудио…", force=True)
@@ -2629,12 +2628,11 @@ async def process_job(job_id: str) -> None:
     if is_audio:
         audio_info = json.loads(row["metadata"])
         owner_audio = is_owner(row["owner_id"]) and is_owner(row["requester_id"] or row["owner_id"])
-        extracted_actions = owner_audio and audio_info.get("_extracted_audio")
         tag_values = audio_tag_values(audio_info, row["title"])
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
                                        performer=tag_values["artist"][:64] or None,
                                        title=tag_values["title"][:64],
-                                       reply_markup=result_buttons(job_id, True, owner_only=owner_audio and not extracted_actions),
+                                       reply_markup=result_buttons(job_id, True),
                                        request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
     else:
@@ -2686,7 +2684,7 @@ async def process_job(job_id: str) -> None:
     uploaded = int(time.time())
     storage.update(job_id, status="sent", file_id=file_id, result_message_id=message.message_id,
                    uploaded_at=uploaded, delete_after=uploaded + LINK_TTL)
-    if is_audio and extracted_actions:
+    if is_audio and owner_audio:
         try:
             await message.answer(
                 "Что сделать с аудио?",
@@ -2697,7 +2695,7 @@ async def process_job(job_id: str) -> None:
                 ]),
             )
         except Exception as exc:
-            log.warning("Could not send extracted audio actions: %s", type(exc).__name__)
+            log.warning("Could not send audio actions: %s", type(exc).__name__)
     try:
         source_request_id = json.loads(row["metadata"]).get("_source_request_message_id")
         if row["owner_id"] < 0 and isinstance(source_request_id, int):
