@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from media_bot.web.links import public_filename
 from media_bot.media.kinescope import manifest_from_page
 from media_bot.i18n import tr
-from media_bot.media.downloader import download_media, estimated_size, limit_video_dimension
-from media_bot.media.downloader import extract_metadata, MediaError, _best_thumbnail
+from media_bot.media.downloader import download_media, estimated_size, limit_video_dimension, normalize_media_url
+from media_bot.media.downloader import extract_metadata, MediaError, _best_thumbnail, video_from_cache
 from yt_dlp.utils import DownloadError
 from media_bot.media.filenames import audio_filename
 from media_bot.media.ranges import parse_clip_range, split_timed_url
@@ -40,6 +40,70 @@ import media_bot.app as app_module
 
 
 class BotRegressions(unittest.TestCase):
+    def test_video_cache_only_uses_full_unexpired_files_of_the_same_requester(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Storage(Path(directory) / "jobs.sqlite3")
+            url = "https://youtu.be/12345678901"
+            canonical = "https://www.youtube.com/watch?v=12345678901"
+            info = {"webpage_url": canonical}
+            clip = {**info, "_clip_range": [3, 5]}
+            job_id = data.add_job(1, url, "Test", clip, "video:360", 1, requester_id=2)
+            for requester, metadata, expiry in [(2, info, 9999999999), (3, info, 9999999999),
+                                                (2, clip, 9999999999), (2, info, 1)]:
+                cached_id = data.add_job(1, canonical, "Test", metadata, "video:720", 2, requester_id=requester)
+                data.update(cached_id, status="sent", file_path=str(cached_id), delete_after=expiry)
+            matches = data.cached_videos(data.get(job_id), clip)
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["selection"], "video:720")
+
+    def test_video_cache_cuts_original_file_and_skips_a_lower_resolution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "source.mp4"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x480:d=3",
+                 "-c:v", "libx264", str(source)], check=True)
+            output = folder / "output"
+            output.mkdir()
+            self.assertIsNone(video_from_cache(source, output, "video:720", (1, 2),
+                                               1_000_000, True, None, None))
+            result = video_from_cache(source, output, "video:360", (1, 2), 1_000_000, True, None, None)
+            self.assertIsNotNone(result)
+            actual = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=height:format=duration",
+                 "-of", "json", str(result)])
+            metadata = json.loads(actual)
+            self.assertEqual(metadata["streams"][0]["height"], 360)
+            self.assertAlmostEqual(float(metadata["format"]["duration"]), 1.0, delta=0.1)
+            self.assertTrue(source.is_file())
+
+    def test_clip_offers_different_cached_resolution_before_queueing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            data = Storage(data_dir / "jobs.sqlite3")
+            url = "https://youtu.be/12345678901"
+            source_id = data.add_job(1, url, "Video", {}, "video:720", 10)
+            source = data_dir / "jobs" / source_id / "video.mp4"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            data.update(source_id, status="sent", file_path=str(source), delete_after=9999999999)
+            clip = data.add_job(1, url, "Clip", {"_clip_range": [3, 5]}, "video:360", 11)
+            fake_bot = SimpleNamespace(send_message=AsyncMock())
+            with (
+                patch.object(app_module, "storage", data, create=True),
+                patch.object(app_module, "DATA_DIR", data_dir),
+                patch.object(app_module, "bot", fake_bot, create=True),
+                patch.object(app_module, "queue_event") as event,
+                patch.object(app_module, "probe_cached_video", return_value={
+                    "streams": [{"codec_type": "video", "width": 1280, "height": 720}],
+                    "format": {"duration": "30"}}),
+            ):
+                asyncio.run(app_module.queue_clip_or_offer_cache(clip, "ru"))
+            self.assertEqual(data.get(clip)["status"], "awaiting_clip_cache")
+            rows = fake_bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([row[0].text for row in rows], ["Из кеша · 720p", "Скачать · 360p", "Отмена"])
+            event.set.assert_not_called()
+
     def test_best_thumbnail_chooses_largest_resolution(self):
         info = {"thumbnail": "https://cdn.example.com/default.jpg", "thumbnails": [
             {"url": "https://cdn.example.com/small.jpg", "width": 320, "height": 180},
@@ -144,6 +208,7 @@ class BotRegressions(unittest.TestCase):
         fake_storage.queued_count.return_value = 0
         fake_storage.settings.return_value = {"language": "ru"}
         fake_storage.add_job.return_value = "clip-job"
+        fake_storage.get.return_value = {"selection": "video:360", "metadata": '{"_clip_range":[35,71]}'}
         with patch.object(app_module, "storage", fake_storage, create=True), \
              patch.object(app_module, "chat_allowed", return_value=True), \
              patch.object(app_module, "maintenance_active", return_value=False), \
@@ -202,6 +267,7 @@ class BotRegressions(unittest.TestCase):
         fake_storage.queued_count.return_value = 0
         fake_storage.settings.return_value = {"language": "ru"}
         fake_storage.add_job.return_value = "clip-job"
+        fake_storage.get.return_value = {"selection": "audio:mp3"}
         with patch.object(app_module, "storage", fake_storage, create=True), \
              patch.object(app_module, "chat_allowed", return_value=True), \
              patch.object(app_module, "maintenance_active", return_value=False), \
@@ -397,6 +463,20 @@ class BotRegressions(unittest.TestCase):
         self.assertFalse(any(entity.type == "code" for entity in
                              fake_bot.send_message.await_args.kwargs["entities"]))
 
+    def test_video_chapters_are_plain_timestamps_and_keep_the_source_title_link(self):
+        url = "https://www.youtube.com/watch?v=Hq4BDqiwETE"
+        row = {"metadata": json.dumps({"description": "04:57 - Глава & детали", "webpage_url": url}),
+               "requester_id": 1, "owner_id": 1, "selection": "video:360", "title": "Видео", "url": url}
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {
+            "hide_title": 0, "hide_meta": 0, "hide_description": 0, "collapse_description": 0})
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            caption, _ = app_module.result_caption(row, 2_000_000)
+            document_caption, _ = app_module.result_caption(row, 2_000_000, video_document=True)
+        self.assertIn(f'<a href="{url}">', caption)
+        self.assertIn("04:57 - Глава &amp; детали", caption)
+        self.assertNotIn("t=297s", caption)
+        self.assertIn("t=297s", document_caption)
+
     def test_youtube_bot_gate_has_specific_download_error(self):
         ydl = MagicMock()
         ydl.__enter__.return_value.extract_info.side_effect = DownloadError(
@@ -549,17 +629,68 @@ class BotRegressions(unittest.TestCase):
     def test_extra_description_replies_to_original_video(self):
         fake_bot = SimpleNamespace(send_message=AsyncMock())
         with patch.object(app_module, "bot", fake_bot, create=True):
-            asyncio.run(app_module.send_description_continuation(123, "слово " * 850, 456))
+            asyncio.run(app_module.send_description_continuation(123, "04:57 - Глава\n" + "слово " * 850, 456))
         self.assertGreater(len(fake_bot.send_message.await_args_list), 1)
         for call in fake_bot.send_message.await_args_list:
             self.assertEqual(call.args[0], 123)
             self.assertEqual(call.kwargs["reply_parameters"].message_id, 456)
+        self.assertTrue(fake_bot.send_message.await_args_list[0].args[1].startswith("04:57 - Глава"))
 
     def test_long_description_keeps_next_timing_line_together(self):
         description = "Первый абзац\n11:00 Почему это случилось\n12:30 Следующая тема"
         cut = description_split_at(description, 20)
         self.assertEqual(description[:cut].rstrip(), "Первый абзац")
         self.assertTrue(description[cut:].startswith("11:00 Почему"))
+
+    def test_long_video_description_moves_timestamps_into_caption_for_in_telegram_seeking(self):
+        promo = "\n".join(f"Рекламная ссылка {i} — https://example.com/promo-{i}" for i in range(18))
+        chapters = "\n".join([
+            "00:00 Ох уж эта Нефть",
+            "10:32 Божественная интеграция",
+            "13:22 Глава 1. Патент US 11.203",
+            "30:02 Мегабожественная интеграция",
+            "01:22:32 Глава 4. Фактор боли",
+            "04:31:53 Глава 9. Перевернуть стол",
+        ])
+        footer = "11.59. Реклама. Рекламодатель ПАО Сбербанк."
+        description = f"{promo}\n\n{chapters}\n\n{footer}"
+        url = "https://www.youtube.com/watch?v=Hq4BDqiwETE"
+        row = {"metadata": json.dumps({"description": description, "webpage_url": url}),
+               "requester_id": 1, "owner_id": 1, "selection": "video:360", "title": "Видео", "url": url}
+        fake_storage = SimpleNamespace(settings=lambda _user_id: {
+            "hide_title": 0, "hide_meta": 0, "hide_description": 0, "collapse_description": 0})
+        with patch.object(app_module, "storage", fake_storage, create=True):
+            caption, rest = app_module.result_caption(row, 2_000_000)
+        for stamp in ("00:00 Ох уж эта Нефть", "30:02 Мегабожественная интеграция", "04:31:53 Глава 9. Перевернуть стол"):
+            self.assertIn(stamp, caption)
+            self.assertNotIn(stamp, rest)
+        self.assertIn("Рекламная ссылка 0", rest)
+        self.assertIn(footer, rest)
+        self.assertNotIn("Рекламная ссылка 0", caption)
+
+    def test_split_description_preserves_order_when_timestamps_already_fit(self):
+        description = "00:00 Начало\n05:10 Середина\n\n" + ("Длинное описание. " * 40)
+        first, rest = app_module.split_description_for_caption(description, 120, prioritize_timestamps=True)
+        self.assertTrue(first.startswith("00:00 Начало\n05:10 Середина\n\nДлинное описание."))
+        self.assertIn("Длинное описание.", rest)
+
+    def test_split_description_splits_overflowing_timestamps_on_line_boundary(self):
+        timings = [f"{i:02d}:00 Глава номер {i}" for i in range(10)]
+        description = "Вступление " * 20 + "\n" + "\n".join(timings)
+        first, rest = app_module.split_description_for_caption(description, 60, prioritize_timestamps=True)
+        self.assertEqual(first, "\n".join(timings[:3]))
+        self.assertTrue(rest.startswith("\n".join(timings[3:])))
+        self.assertIn("Вступление", rest)
+
+    def test_status_reports_active_transcription_and_download_work(self):
+        with patch.object(app_module, "current_job", None), \
+             patch.dict(app_module.active_external_tasks, {}, clear=True):
+            self.assertEqual(app_module.active_work_label(), "нет")
+            app_module.active_external_tasks["transcription"] = "распознавание (Видео)"
+            self.assertEqual(app_module.active_work_label(), "распознавание (Видео)")
+        with patch.object(app_module, "current_job", "job42"), \
+             patch.dict(app_module.active_external_tasks, {"transcription": "распознавание (Видео)"}, clear=True):
+            self.assertEqual(app_module.active_work_label(), "job42, распознавание (Видео)")
 
     def test_yandex_admin_button_uses_short_status_in_both_languages(self):
         for language, connected, disconnected in (
@@ -762,9 +893,10 @@ class BotRegressions(unittest.TestCase):
             "https://kinescope.io/embed/cUmPgygUktYyShib8WqSzZ?t=0"))
         self.assertIsNotNone(validate_platform_url("https://127.0.0.1/watch?v=1"))
 
-    def test_vk_live_link_gets_specific_error(self):
-        error = validate_platform_url("https://vkvideo.ru/live-60345511_456239064")
-        self.assertIn("Прямая трансляция", error)
+    def test_vk_live_link_resolves_to_recording_by_id(self):
+        url = normalize_media_url("https://vkvideo.ru/live-60417195_456239107?from=share")
+        self.assertEqual(url, "https://vk.com/video-60417195_456239107")
+        self.assertIsNone(validate_platform_url(url))
 
     def test_hls_video_size_is_estimated_from_variant_bitrate(self):
         info = {"duration": 2860, "formats": [

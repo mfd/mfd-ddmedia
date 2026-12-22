@@ -15,6 +15,7 @@ from aiohttp import web
 
 from ..data.storage import Storage
 from ..media.filenames import audio_stem, transliterated_stem
+from .stem_player import register_stem_routes
 
 
 def _public_filename(row, *, transliterate: bool, include_audio_artist: bool = True) -> str:
@@ -44,7 +45,7 @@ def public_path(row) -> str:
     return f"/tmp_mfdmediabot/{date}/{quote(public_filename(row))}"
 
 
-def create_app(storage: Storage) -> web.Application:
+def create_app(storage: Storage, data_dir: Path | None = None) -> web.Application:
     app = web.Application()
     download_slots = asyncio.Semaphore(8)
 
@@ -152,12 +153,13 @@ def create_app(storage: Storage) -> web.Application:
     app.router.add_route("GET", "/CHANGELOG.txt", changelog)
     app.router.add_route("GET", "/tmp_mfdmediabot/{date}/{filename}", file_handler)
     app.router.add_route("HEAD", "/tmp_mfdmediabot/{date}/{filename}", file_handler)
+    register_stem_routes(app, data_dir)
     return app
 
 
 async def start_server(storage: Storage, host: str, port: int, cert_file: str = "", key_file: str = "",
-                       legacy_port: int = 0) -> web.AppRunner:
-    runner = web.AppRunner(create_app(storage))
+                       legacy_port: int = 0, data_dir: Path | None = None) -> web.AppRunner:
+    runner = web.AppRunner(create_app(storage, data_dir=data_dir))
     await runner.setup()
     ssl_context = None
     if cert_file and key_file:

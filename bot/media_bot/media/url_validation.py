@@ -15,6 +15,7 @@ SUPPORTED_HOSTS = {
     "vk.com", "vkvideo.ru", "x.com", "twitter.com", "facebook.com", "fb.watch",
     "vimeo.com", "player.vimeo.com",
     "music.yandex.ru", "music.yandex.com", "kinescope.io",
+    "dzen.ru", "ok.ru",
     "soundcloud.com", "on.soundcloud.com", "mixcloud.com",
     "open.spotify.com", "spotify.link", "twitch.tv", "clips.twitch.tv",
 }
@@ -95,10 +96,19 @@ def validate_platform_url(url: str) -> str | None:
         if ((len(parts) == 2 and parts[0] == "embed") or len(parts) == 1) and re.fullmatch(r"[A-Za-z0-9_-]{8,64}", parts[-1]):
             return None
         return "Пришлите прямую ссылку Kinescope на одно видео."
-    if host == "vkvideo.ru" and re.fullmatch(r"/live-\d+_\d+", path):
-        return ("Прямая трансляция VK сейчас не поддерживается. "
-                "После завершения эфира пришлите ссылку на его запись.")
+    if host == "dzen.ru":
+        if len(parts) == 3 and parts[:2] == ["video", "watch"] and re.fullmatch(r"[A-Za-z0-9_-]+", parts[2]):
+            return None
+        if (len(parts) in {2, 4} and parts[0] == "media"
+                and re.fullmatch(r"(?:[a-z0-9-]+-)?[a-z0-9]+", parts[-1])
+                and (len(parts) == 2 or (parts[1] == "id" and re.fullmatch(r"[a-z0-9]+", parts[2])))):
+            return None
+        return "Пришлите прямую ссылку Дзен на отдельное видео."
+    if host == "ok.ru":
+        if len(parts) == 2 and parts[0] in {"video", "videoembed"} and re.fullmatch(r"[\d-]+", parts[1]):
+            return None
+        return "Пришлите прямую ссылку Одноклассников на отдельное видео."
     if not supported_host(host):
         return ("Этот сайт пока не поддерживается. Пришлите ссылку на YouTube, Vimeo, Instagram, TikTok, "
-                "Twitch, SoundCloud, Mixcloud, Kinescope, VK, X, Facebook или Яндекс Музыку.")
+                "Twitch, SoundCloud, Mixcloud, Kinescope, Дзен, OK.ru, VK, X, Facebook или Яндекс Музыку.")
     return None

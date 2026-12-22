@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import io
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -85,6 +86,12 @@ def normalize_media_url(raw: str) -> str:
     else:
         if not address.is_global:
             raise MediaError("Локальные адреса не поддерживаются.")
+    if host in {"www.dzen.ru", "www.ok.ru"}:
+        value = urlunparse(parsed._replace(netloc=host.removeprefix("www.")))
+    if host in {"vkvideo.ru", "www.vkvideo.ru", "m.vkvideo.ru"}:
+        recording = re.fullmatch(r"/live(-?\d+_\d+)/?", parsed.path)
+        if recording:
+            return f"https://vk.com/video{recording[1]}"
     return value
 
 
@@ -121,6 +128,24 @@ def _best_thumbnail(info: dict[str, Any], fallback: str = "") -> str:
     return str(info.get("thumbnail") or fallback or "")[:2048]
 
 
+def _instagram_cookie_options() -> dict[str, Any]:
+    configured = os.environ.get("INSTAGRAM_COOKIE_FILE")
+    if not configured:
+        return {}
+    try:
+        lines = Path(configured).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise MediaError("Сессия Instagram недоступна на сервере. Обратитесь к администратору.") from exc
+    entries = []
+    for line in lines:
+        domain = line.split("\t", 1)[0].removeprefix("#HttpOnly_").lstrip(".").lower()
+        if line.count("\t") == 6 and (domain == "instagram.com" or domain.endswith(".instagram.com")):
+            entries.append(line)
+    if not entries:
+        raise MediaError("Файл сессии Instagram пуст или имеет неверный формат.")
+    return {"cookiefile": io.StringIO("# Netscape HTTP Cookie File\n" + "\n".join(entries) + "\n")}
+
+
 def extract_metadata(url: str) -> dict[str, Any]:
     host = urlparse(url).hostname
     try:
@@ -149,13 +174,16 @@ def extract_metadata(url: str) -> dict[str, Any]:
     except DownloadError as first_error:
         if is_instagram_url:
             try:
-                with yt_dlp.YoutubeDL({**opts, "impersonate": ImpersonateTarget("chrome")}) as ydl:
+                with yt_dlp.YoutubeDL({**opts, **_instagram_cookie_options(),
+                                        "impersonate": ImpersonateTarget("chrome")}) as ydl:
                     info = ydl.extract_info(source_url, download=False)
             except DownloadError as retry_error:
                 diagnostic = f"first: {first_error}; browser retry: {retry_error}"
                 if "you need to log in" in diagnostic.lower():
                     raise MediaError(
-                        "Для этой истории Instagram нужен вход в аккаунт. Бот пока не поддерживает авторизацию Instagram.",
+                        ("Для этой истории Instagram нужен вход в аккаунт. Сессия на сервере отклонена."
+                         if os.environ.get("INSTAGRAM_COOKIE_FILE") else
+                         "Для этой истории Instagram нужен вход в аккаунт. Администратору необходимо подключить сессию Instagram на сервере."),
                         diagnostic=diagnostic,
                     ) from retry_error
                 raise MediaError(
@@ -188,6 +216,10 @@ def extract_metadata(url: str) -> dict[str, Any]:
             raise MediaError("Эта ссылка содержит несколько медиафайлов. Обработка подборок и каруселей ещё добавляется.")
     if not isinstance(info, dict) or not info.get("id"):
         raise MediaError("Не удалось получить данные о медиафайле по этой ссылке.")
+    if info.get("extractor_key") == "VK" and (
+        info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}
+    ):
+        raise MediaError("Запись VK станет доступна после завершения эфира. Пришлите ссылку ещё раз.")
     is_instagram = info.get("extractor_key") == "Instagram"
     duration = info.get("duration")
     if is_instagram and not duration:
@@ -319,19 +351,21 @@ def format_selector(selection: str) -> str:
     raise MediaError("Неверный формат.")
 
 
-def convert_video(path: Path, args: list[str], progress) -> None:
+def convert_video(path: Path, args: list[str], progress, *, duration: int | None = None) -> None:
     if progress is None:
         subprocess.run(args, capture_output=True, timeout=14400, check=True)
         return
     progress(0, None)
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        capture_output=True, text=True, timeout=30)
-    try:
-        total = max(1, int(float(probe.stdout.strip()) * 1_000_000))
-    except (ValueError, OverflowError):
-        total = None
+    total = duration * 1_000_000 if duration else None
+    if total is None:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=30)
+        try:
+            total = max(1, int(float(probe.stdout.strip()) * 1_000_000))
+        except (ValueError, OverflowError):
+            total = None
     progress(0, total)
     # The download worker supervises the entire FFmpeg process group.
     with subprocess.Popen([*args[:1], "-progress", "pipe:1", *args[1:]],
@@ -344,6 +378,70 @@ def convert_video(path: Path, args: list[str], progress) -> None:
                 progress(min(amount, (total * 99) // 100) if total else amount, total)
         if process.wait():
             raise subprocess.CalledProcessError(process.returncode, args)
+
+
+def probe_cached_video(source: Path) -> dict:
+    return json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,codec_name,width,height,pix_fmt:stream_side_data=rotation",
+         "-of", "json", str(source)], stderr=subprocess.DEVNULL, timeout=30))
+
+
+def cached_video_dimensions(video: dict) -> tuple[int, int]:
+    width, height = video["width"], video["height"]
+    if any(int(item.get("rotation", 0)) % 180 for item in video.get("side_data_list", [])):
+        return height, width
+    return width, height
+
+
+def video_from_cache(source: Path, job_dir: Path, selection: str, clip_range: tuple[int, int] | None,
+                     max_bytes: int, apple_compatible: bool, max_dimension: int | None,
+                     conversion_progress, *, exact: bool = False) -> Path | None:
+    target = job_dir / ("media.mp4" if clip_range else "media" + source.suffix)
+    try:
+        info = probe_cached_video(source)
+        video = next((stream for stream in info["streams"] if stream.get("codec_type") == "video"), None)
+        if not video:
+            return None
+        if not clip_range:
+            audio = next((stream for stream in info["streams"] if stream.get("codec_type") == "audio"), None)
+            compatible = (source.suffix.lower() == ".mp4" and video.get("codec_name") == "h264"
+                          and video.get("pix_fmt") == "yuv420p" and (not audio or audio.get("codec_name") == "aac"))
+            if source.stat().st_size > max_bytes or (apple_compatible and not compatible):
+                return None
+            os.link(source, target)
+            return target
+
+        start, end = clip_range
+        if not 0 <= start < end <= float(info["format"]["duration"]) + 0.05:
+            return None
+        width, height = cached_video_dimensions(video)
+        by_width = selection.endswith(":portrait")
+        requested = selection.split(":")[1]
+        selected_dimension = min(width, height) if requested == "best" and max_dimension else (width if by_width else height)
+        desired = max_dimension if requested == "best" else int(requested)
+        if desired and (selected_dimension < desired or (exact and selected_dimension != desired)):
+            return None
+        scale = "-2:-2"
+        if max_dimension and min(width, height) > max_dimension:
+            scale = f"{max_dimension}:-2" if width < height else f"-2:{max_dimension}"
+        if requested != "best" and selected_dimension > int(requested):
+            bound = min(int(requested), max_dimension) if max_dimension else int(requested)
+            scale = f"{bound}:-2" if by_width else f"-2:{bound}"
+        filters = ["-vf", f"scale={scale}"] if scale != "-2:-2" else []
+        convert_video(source, [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-ss", str(start), "-i", str(source), "-t", str(end - start),
+            "-map", "0:v:0", "-map", "0:a:0?", *filters, "-threads", "1",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(target),
+        ], conversion_progress, duration=end - start)
+        if 0 < target.stat().st_size <= max_bytes:
+            return target
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    target.unlink(missing_ok=True)
+    return None
 
 
 def limit_video_dimension(path: Path, maximum: int, conversion_progress=None) -> Path:
@@ -439,6 +537,7 @@ def download_media(url: str, selection: str, job_dir: Path, max_bytes: int,
     source_url, _ = _source_for_extraction(url)
     if (urlparse(url).hostname or "").lower() in {"instagram.com", "www.instagram.com"}:
         opts["impersonate"] = ImpersonateTarget("chrome")
+        opts.update(_instagram_cookie_options())
     if source_url != url:
         opts["http_headers"] = {"Referer": url}
     if selection == "audio:m4a":

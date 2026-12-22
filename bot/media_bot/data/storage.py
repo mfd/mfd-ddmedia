@@ -154,6 +154,20 @@ class Storage:
     def get(self, job_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
 
+    def cached_videos(self, job: sqlite3.Row, info: dict) -> list[sqlite3.Row]:
+        return self.db.execute(
+            """SELECT * FROM jobs
+               WHERE owner_id=? AND COALESCE(requester_id, owner_id)=? AND id<>?
+                 AND status IN ('sent', 'link_only') AND file_path IS NOT NULL AND delete_after>?
+                 AND selection LIKE 'video:%'
+                 AND (url=? OR json_extract(metadata, '$.webpage_url')=?)
+                 AND (selection=? OR ?)
+                 AND json_extract(metadata, '$._clip_range') IS NULL
+               ORDER BY updated_at DESC LIMIT 12""",
+            (job["owner_id"], job["requester_id"] or job["owner_id"], job["id"], int(time.time()),
+             job["url"], info.get("webpage_url"), job["selection"], bool(info.get("_clip_range"))),
+        ).fetchall()
+
     def start_playlist_batch(self, card: sqlite3.Row, selection: str) -> str | None:
         if selection not in {"audio:m4a", "audio:mp3"}:
             raise ValueError("Unsupported playlist format")
@@ -413,7 +427,7 @@ class Storage:
         )
         self.db.execute(
             "DELETE FROM jobs WHERE updated_at < ? AND file_path IS NULL "
-            "AND status IN ('sent','link_only','failed','cancelled','deleted','awaiting_selection')",
+            "AND status IN ('sent','link_only','failed','cancelled','deleted','awaiting_selection','awaiting_clip_cache')",
             (cutoff,),
         )
         self.db.execute("DELETE FROM prompts WHERE created_at < ?", (now - 86400,))

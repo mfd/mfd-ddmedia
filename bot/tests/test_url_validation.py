@@ -9,6 +9,20 @@ from media_bot.media.url_validation import validate_platform_url
 
 
 class URLValidationTests(unittest.TestCase):
+    def test_dzen_and_ok_video_urls(self):
+        for url in (
+            "https://dzen.ru/video/watch/65cb64c09d0b0c7061f2738c",
+            "https://www.dzen.ru/video/watch/65cb64c09d0b0c7061f2738c?from=feed",
+            "https://ok.ru/video/1091989015073",
+            "https://www.ok.ru/videoembed/1091989015073",
+            "https://dzen.ru/media/id/606fd806cc13cb3c58c05cf5/example-60c7c443da18892ebfe85ed7",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(validate_platform_url(url))
+        for url in ("https://dzen.ru/", "https://ok.ru/profile/123", "https://ok.ru/video/bad"):
+            with self.subTest(url=url):
+                self.assertIsNotNone(validate_platform_url(url))
+
     def test_twitch_vods_and_clips(self):
         for url in (
             "https://www.twitch.tv/videos/2933626360",

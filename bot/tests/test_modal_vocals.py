@@ -61,7 +61,7 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_stage_timer_does_not_repeat_model_request(self):
         from media_bot.integrations import modal_vocals as module
         status=SimpleNamespace(edit_text=AsyncMock())
-        async def inference(*args, on_event):
+        async def inference(*args, on_event, transcription=False):
             await on_event({"completed": 1, "total": 4, "remaining_seconds": 3})
             await asyncio.sleep(.025)
             return b'zip'
@@ -110,13 +110,82 @@ class ModalAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all((root/key/name).is_file() for name in ['original.mp3','vocals.mp3','instrumental.mp3']))
             markup=message.answer.await_args.kwargs['reply_markup']
             self.assertEqual(len(markup.inline_keyboard[0]),3)
-            self.assertEqual(markup.inline_keyboard[1][0].text, '← Назад')
-            self.assertEqual(markup.inline_keyboard[1][0].callback_data, 'menu:home')
+            self.assertEqual(markup.inline_keyboard[1][0].text, 'Разобрать вокал')
+            self.assertEqual(markup.inline_keyboard[2][0].text, 'Разобрать инструментал')
+            self.assertEqual(markup.inline_keyboard[-1][0].text, '← Назад')
+            self.assertEqual(markup.inline_keyboard[-1][0].callback_data, 'menu:home')
             self.assertEqual(markup.inline_keyboard[0][2].text, 'Инструментал')
             metadata_messages=[call.args[0] for call in message.answer.await_args_list
                                if call.kwargs.get('parse_mode')=='HTML']
             self.assertIn('<b>Артист:</b> Artist', metadata_messages[0])
             status.delete.assert_awaited_once()
+
+    async def test_vocal_details_reuses_cached_stem_and_results(self):
+        import json
+        from media_bot.integrations import modal_vocals as module
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            key = 'a' * 32
+            folder = data / 'modal-tests' / key
+            folder.mkdir(parents=True)
+            (folder.parent / (key + '.json')).write_text(json.dumps({
+                'title': 'Track', 'artist': 'Artist', 'expires_at': 9999999999}))
+            source = folder / 'vocals.mp3'
+            source.write_bytes(b'vocal')
+            status = SimpleNamespace(edit_text=AsyncMock())
+            message = SimpleNamespace(chat=SimpleNamespace(type='private', id=1),
+                                      answer=AsyncMock(return_value=status))
+            query = SimpleNamespace(message=message, from_user=SimpleNamespace(id=1),
+                                    answer=AsyncMock(), data='vtest:vocal-detail:' + key)
+            bot = SimpleNamespace(send_media_group=AsyncMock())
+            handler = create_router(1, data).callback_query.handlers[0].callback
+            with patch.dict('os.environ', {'MODAL_VOCAL_DETAILS_URL': 'https://example.com',
+                                           'MODAL_VOCAL_TOKEN': 'fixture'}), \
+                 patch.object(module, 'audio_duration', AsyncMock(return_value=60)), \
+                 patch.object(module, 'detect_active_stems', AsyncMock(return_value=['Основной вокал'])), \
+                 patch.object(module, 'upload_audio', AsyncMock(return_value=archive_bytes(
+                     ['lead.mp3', 'backing.mp3']))) as upload:
+                await handler(query, bot)
+                await handler(query, bot)
+            upload.assert_awaited_once()
+            self.assertEqual(upload.await_args.args[0], source)
+            self.assertEqual(bot.send_media_group.await_count, 2)
+            self.assertEqual(len(bot.send_media_group.await_args.kwargs['media']), 2)
+            edits = [call.args[0] for call in status.edit_text.await_args_list]
+            self.assertTrue(any('2/4.' in text for text in edits))
+            self.assertTrue(any('3/4.' in text for text in edits))
+            self.assertTrue(any('4/4.' in text for text in edits))
+            self.assertIn('Обнаружено голосов: 1', edits[-1])
+
+    def test_stem_player_button_and_group_resolution(self):
+        import json
+        from media_bot.integrations.modal_vocals import stem_player_button
+        from media_bot.web.stem_player import render_stem_player_html, resolve_stem_group
+        key = 'b' * 32
+        with patch.dict('os.environ', {'PUBLIC_BASE_URL': 'https://bot.example.com'}):
+            button = stem_player_button(key, 'main')
+            self.assertIsNotNone(button)
+            self.assertEqual(button.text, '🎛 Показать дорожки')
+            self.assertEqual(button.web_app.url, f'https://bot.example.com/stems/{key}/main')
+        with patch.dict('os.environ', {'PUBLIC_BASE_URL': 'http://insecure.example.com'}):
+            self.assertIsNone(stem_player_button(key, 'main'))
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            folder = data / 'modal-tests' / key
+            folder.mkdir(parents=True)
+            (folder.parent / (key + '.json')).write_text(json.dumps({
+                'title': 'Мины', 'artist': 'Андрей Катиков', 'expires_at': 9999999999}))
+            (folder / 'vocals.mp3').write_bytes(b'v')
+            (folder / 'instrumental.mp3').write_bytes(b'i')
+            resolved = resolve_stem_group(data, key, 'main')
+            self.assertIsNotNone(resolved)
+            card, _, stems = resolved
+            self.assertEqual([s['id'] for s in stems], ['vocals', 'instrumental'])
+            page = render_stem_player_html(card, stems)
+            self.assertIn('telegram-web-app.js', page)
+            self.assertIn('Андрей Катиков — Мины', page)
+            self.assertIsNone(resolve_stem_group(data, 'bad-key', 'main'))
+
 
 class ModalFileTests(unittest.TestCase):
     def test_video_has_no_attachment_or_split_button(self):

@@ -13,10 +13,13 @@ from pathlib import Path
 
 import modal
 
-MODEL = 'mobiuslabsgmbh/faster-whisper-large-v3-turbo'
+RUSSIAN_QUALITY = os.environ.get('MFD_WHISPER_VARIANT') == 'ru-quality'
+MODEL = ('Systran/faster-whisper-large-v3' if RUSSIAN_QUALITY
+         else 'mobiuslabsgmbh/faster-whisper-large-v3-turbo')
+MODEL_DIR = '/models/whisper-large-v3' if RUSSIAN_QUALITY else '/models/whisper-turbo'
 MAX_BYTES = 50 * 1024**2
 MAX_SECONDS = 1800
-LANGUAGES = {'ru', 'en', 'tt', 'auto'}
+LANGUAGES = {'ru'} if RUSSIAN_QUALITY else {'ru', 'en', 'tt', 'auto'}
 image = (
     modal.Image.debian_slim(python_version='3.12')
     .apt_install('ffmpeg')
@@ -24,18 +27,19 @@ image = (
                  'nvidia-cublas-cu12', 'nvidia-cudnn-cu12==9.*')
     # PyAV 19 removed metadata_errors, still passed by faster-whisper 1.2.1.
     .pip_install('av==16.0.1')
-    .env({'LD_LIBRARY_PATH': '/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:'
+    .env({'MFD_WHISPER_VARIANT': 'ru-quality' if RUSSIAN_QUALITY else 'turbo',
+          'LD_LIBRARY_PATH': '/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:'
                             '/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib'})
     .run_commands(
         'python -c "from huggingface_hub import snapshot_download; '
-        f"snapshot_download('{MODEL}', local_dir='/models/whisper-turbo')\""
+        f"snapshot_download('{MODEL}', local_dir='{MODEL_DIR}')\""
     )
 )
 with image.imports():
     from fastapi import File, Form, Header, HTTPException, UploadFile
     from fastapi.responses import Response, JSONResponse, StreamingResponse
 
-app = modal.App('mfd-ddmedia-transcriber')
+app = modal.App('mfd-ddmedia-whisper-large-v3' if RUSSIAN_QUALITY else 'mfd-ddmedia-whisper-large-v3-turbo')
 
 
 @app.cls(image=image, gpu='L4', scaledown_window=5, timeout=600, max_containers=1,
@@ -49,7 +53,7 @@ class Transcriber:
             raise RuntimeError('transcriber-auth must contain API_TOKEN')
         self.authorization = f'Bearer {token}'.encode()
         self.lock = threading.Lock()
-        self.model = WhisperModel('/models/whisper-turbo', device='cuda', compute_type='float16',
+        self.model = WhisperModel(MODEL_DIR, device='cuda', compute_type='float16',
                                   local_files_only=True)
 
     @modal.fastapi_endpoint(method='POST')

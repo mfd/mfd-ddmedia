@@ -13,6 +13,7 @@ import io
 import logging
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import zipfile
@@ -47,7 +48,7 @@ with image.imports():
     from fastapi import File, Form, Header, HTTPException, UploadFile
     from fastapi.responses import Response, StreamingResponse
 
-app = modal.App("mfd-ddmedia-vocal-remover")
+app = modal.App("mfd-ddmedia-bs-roformer")
 
 
 @app.cls(
@@ -85,6 +86,7 @@ class VocalRemover:
         file: UploadFile = File(...),
         authorization: str | None = Header(default=None),
         stream: bool = Form(False),
+        transcription: bool = Form(False),
     ) -> Response:
         if not hmac.compare_digest((authorization or "").encode(), self.authorization):
             file.file.close()
@@ -107,7 +109,7 @@ class VocalRemover:
             file.file.close()
         if not stream:
             with temporary:
-                payload = self.run_separation(source)
+                payload = self.run_separation(source, transcription=transcription)
             return Response(payload, media_type="application/zip",
                             headers={"Content-Disposition": 'attachment; filename="stems.zip"'})
 
@@ -116,7 +118,7 @@ class VocalRemover:
         def run():
             try:
                 with temporary:
-                    payload = self.run_separation(source, events.put)
+                    payload = self.run_separation(source, events.put, transcription=transcription)
                 events.put({"type": "result", "data": {"zip": base64.b64encode(payload).decode("ascii")}})
             except Exception:
                 logger.exception("Audio separation failed")
@@ -132,7 +134,7 @@ class VocalRemover:
 
         return StreamingResponse(stream_events(), media_type="application/x-ndjson")
 
-    def run_separation(self, source: Path, publish=None) -> bytes:
+    def run_separation(self, source: Path, publish=None, *, transcription: bool = False) -> bytes:
         from audio_separator.separator.architectures import mdxc_separator
 
         root = source.parent
@@ -158,18 +160,30 @@ class VocalRemover:
                 raise RuntimeError("Separation model is not initialized")
             previous_dir = self.separator.output_dir
             previous_model_dir = model.output_dir
+            previous_format = self.separator.output_format
+            previous_model_format = model.output_format
             try:
                 # The architecture retains its own copy of output_dir.
                 self.separator.output_dir = directory
                 model.output_dir = directory
+                if transcription:
+                    self.separator.output_format = "WAV"
+                    model.output_format = "WAV"
                 with patch.object(mdxc_separator, "tqdm", tracked if publish else original):
                     self.separator.separate(
                         str(source),
                         custom_output_names={"Vocals": "vocals", "Instrumental": "instrumental"},
                     )
+                if transcription:
+                    # Keep the separator output lossless until the 16 kHz mono ASR conversion.
+                    subprocess.run(
+                        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                         "-i", str(root / "vocals.wav"), "-vn", "-ac", "1", "-ar", "16000",
+                         "-c:a", "flac", str(root / "vocals.flac")],
+                        check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 archive = io.BytesIO()
                 with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
-                    for name in ("vocals.mp3", "instrumental.mp3"):
+                    for name in (("vocals.flac",) if transcription else ("vocals.mp3", "instrumental.mp3")):
                         stem = root / name
                         if not stem.is_file() or stem.stat().st_size == 0:
                             raise RuntimeError(f"Model did not produce {name}")
@@ -178,5 +192,7 @@ class VocalRemover:
             finally:
                 self.separator.output_dir = previous_dir
                 model.output_dir = previous_model_dir
+                self.separator.output_format = previous_format
+                model.output_format = previous_model_format
 
         return payload

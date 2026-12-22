@@ -8,7 +8,7 @@ import time
 import traceback
 from pathlib import Path
 
-from ..media.downloader import MediaError, download_media
+from ..media.downloader import MediaError, download_media, video_from_cache
 from .network_guard import install_public_network_guard
 from .protocol import protocol_stream
 from ..ops.user_errors import safe_error_detail, error_detail
@@ -34,6 +34,8 @@ def main() -> None:
         clip = clip[2:]
     mp3_quality = 192
     max_video_dimension = None
+    cached_videos = []
+    cache_only = False
     while clip:
         if len(clip) < 2:
             raise ValueError("Invalid download worker arguments")
@@ -43,6 +45,10 @@ def main() -> None:
             mp3_quality = int(value)
         elif flag == "--max-video-dimension":
             max_video_dimension = int(value)
+        elif flag == "--cached-video":
+            cached_videos.append(Path(value))
+        elif flag == "--cache-only":
+            cache_only = value == "1"
         else:
             raise ValueError("Invalid download worker arguments")
     last_progress = 0.0
@@ -58,6 +64,17 @@ def main() -> None:
         emit("conversion", processed=amount, total=total)
 
     try:
+        job_dir = Path(directory)
+        if cached_videos:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            for source in cached_videos:
+                cached = video_from_cache(source, job_dir, selection, clip_range, int(max_file),
+                                          apple_compatible == "1", max_video_dimension, conversion, exact=True)
+                if cached is not None:
+                    emit("result", path=str(cached))
+                    return
+        if cache_only:
+            raise MediaError("Сохранённое видео больше недоступно. Запросите фрагмент заново.")
         result = download_media(url, selection, Path(directory), int(max_file),
                                 int(min_free), int(max_temp), progress, lambda: False,
                                 apple_compatible == "1", clip_range, mp3_quality,

@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import fcntl
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -11,11 +12,14 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -28,7 +32,8 @@ from .integrations.modal_billing import billing_status
 from .integrations.modal_transcription import create_router as create_transcription_router
 from .integrations.modal_vocals import create_router as create_modal_vocal_router, cleanup_results as cleanup_modal_results
 from .web.links import public_path, start_server
-from .media.downloader import MediaError, estimated_size, is_portrait, normalize_media_url, offered_heights
+from .media.downloader import (MediaError, cached_video_dimensions, estimated_size, is_portrait,
+                               normalize_media_url, offered_heights, probe_cached_video)
 from .media.filenames import audio_filename
 from .media.tags import audio_tag_values, write_audio_tags
 from .media.search import candidates as search_candidates
@@ -68,6 +73,7 @@ router = Router()
 queue_event = asyncio.Event()
 cancelled_jobs: set[str] = set()
 current_job: str | None = None
+active_external_tasks: dict[str, str] = {}
 low_disk_mode = False
 last_progress: dict[str, float] = {}
 progress_state: dict[str, dict] = {}
@@ -75,7 +81,7 @@ heavy_job_lock = asyncio.Lock()
 bot: Bot
 BOT_USERNAME = ""
 SCRIPT_STARTED = time.monotonic()
-SCRIPT_VERSION = "2026.12.08.11.95"
+SCRIPT_VERSION = "2026.12.22.01"
 INSTAGRAM_METADATA_ATTEMPTS = 3
 INSTAGRAM_RETRY_DELAY = 20
 BUG_REPORT_TAG = re.compile(r"(?<!\w)(?:#bug[_-]?report|bug report)\b", re.IGNORECASE)
@@ -483,6 +489,11 @@ def stored_media_bytes() -> dict[str, int]:
     return totals
 
 
+TIMESTAMP_LINE = re.compile(
+    r"^\s*(?:[-–—•*]\s+|\d+[.)]\s+)?[\[(]?(?:\d{1,3}:\d{2}:\d{2}|\d{1,2}:\d{2})[\])]?(?:\s*[-–—:|]?\s+\S)"
+)
+
+
 def description_split_at(description: str, limit: int) -> int:
     """Keep a line or word intact when a Telegram caption/message fills up."""
     if len(description) <= limit:
@@ -495,6 +506,44 @@ def description_split_at(description: str, limit: int) -> int:
         return line_end + 1
     word_end = max(prefix.rfind(" "), prefix.rfind("\t"), line_end)
     return word_end + 1 if word_end >= limit // 2 else limit
+
+
+def split_description_for_caption(description: str, available: int, *,
+                                  prioritize_timestamps: bool = False) -> tuple[str, str]:
+    """Keep video timestamps in the media caption so Telegram seeks in-player."""
+    if len(description) <= available:
+        return description, ""
+    if available <= 0:
+        return "", description
+    cut = description_split_at(description, available)
+    first = description[:cut].rstrip()
+    rest = description[cut:].lstrip()
+    if not prioritize_timestamps or not any(TIMESTAMP_LINE.match(line) for line in rest.splitlines()):
+        return first, rest
+    lines = description.splitlines()
+    timing_lines = [line.strip() for line in lines if TIMESTAMP_LINE.match(line)]
+    if len(timing_lines) < 2:
+        return first, rest
+    other_lines = [line for line in lines if not TIMESTAMP_LINE.match(line)]
+    other_text = re.sub(r"\n{3,}", "\n\n", "\n".join(other_lines)).strip()
+    caption_timings: list[str] = []
+    overflow_timings: list[str] = []
+    used = 0
+    for line in timing_lines:
+        extra = len(line) + (1 if caption_timings else 0)
+        if not overflow_timings and used + extra <= available:
+            caption_timings.append(line)
+            used += extra
+        else:
+            overflow_timings.append(line)
+    if not caption_timings:
+        return first, rest
+    rest_parts = []
+    if overflow_timings:
+        rest_parts.append("\n".join(overflow_timings))
+    if other_text:
+        rest_parts.append(other_text)
+    return "\n".join(caption_timings), "\n\n".join(rest_parts)
 
 
 def description_chunks(description: str, limit: int = 3900):
@@ -529,7 +578,7 @@ async def send_description_continuation(chat_id: int, description: str, media_me
                                reply_parameters=ReplyParameters(message_id=media_message_id))
 
 
-def result_caption(row, actual_size: int) -> tuple[str, str]:
+def result_caption(row, actual_size: int, *, video_document: bool = False) -> tuple[str, str]:
     info = json.loads(row["metadata"])
     settings = storage.settings(row["requester_id"] or row["owner_id"])
     is_audio = row["selection"].startswith("audio:")
@@ -590,13 +639,13 @@ def result_caption(row, actual_size: int) -> tuple[str, str]:
         return header, ""
     visible_header = html.unescape(re.sub(r"<[^>]*>", "", header))
     available = max(0, 980 - len(visible_header) - 4)
-    cut = description_split_at(description, available)
-    first = description[:cut].rstrip()
-    shown = linkify_youtube_chapters(first, source)
-    if shown and settings["collapse_description"] and len(description) <= available:
+    first, rest = split_description_for_caption(
+        description, available, prioritize_timestamps=not video_document)
+    shown = linkify_youtube_chapters(first, source) if video_document else html.escape(first)
+    if shown and settings["collapse_description"] and not rest:
         shown = f"<blockquote expandable>{shown}</blockquote>"
     caption = header + (("\n\n" if header else "") + shown if shown else "")
-    return caption, description[cut:].lstrip()
+    return caption, rest
 
 
 def format_audio_range(start: int, end: int) -> str:
@@ -913,6 +962,10 @@ def source_label(url: str) -> str:
         return "YouTube"
     if host == "kinescope.io" or host.endswith(".kinescope.io"):
         return "Kinescope"
+    if host == "dzen.ru":
+        return "Дзен"
+    if host == "ok.ru":
+        return "OK.ru"
     if host in {"music.yandex.ru", "music.yandex.com"}:
         return "Яндекс Музыка"
     if host in {"soundcloud.com", "on.soundcloud.com"}:
@@ -1207,13 +1260,18 @@ async def enable_group(message: Message) -> None:
     await message.answer("Бот включён в этом чате. Отправьте /dd и ссылку на видео, затем выберите качество. Файл появится здесь после скачивания.")
 
 
+def active_work_label() -> str:
+    items = ([current_job] if current_job else []) + list(active_external_tasks.values())
+    return ", ".join(items) if items else "нет"
+
+
 @router.message(Command("status"))
 async def status_command(message: Message) -> None:
     if not message.from_user or not is_owner(message.from_user.id):
         return
     queued = storage.db.execute("SELECT count(*) FROM jobs WHERE status='queued'").fetchone()[0]
     await message.answer(
-        f"В работе: {current_job or 'нет'}\n"
+        f"В работе: {active_work_label()}\n"
         f"В очереди: {queued}"
     )
 
@@ -1806,9 +1864,7 @@ async def receive_url(message: Message) -> None:
             new_id = storage.add_job(source["owner_id"], source["url"], title, clip_info,
                                      options["selection"], message.message_id,
                                      requester_id=requester_id)
-            position = storage.db.execute("SELECT count(*) FROM jobs WHERE status='queued'").fetchone()[0]
-            await change_status(new_id, tr(language, "clip_queued").format(position=position), force=True)
-            queue_event.set()
+            await queue_clip_or_offer_cache(new_id, language)
             return
         if pending["action"] == "audio_edit_range":
             try:
@@ -1963,8 +2019,7 @@ async def receive_url(message: Message) -> None:
         title = f"{info['title']} [{format_audio_range(start, end)}]"
         job_id = storage.add_job(message.chat.id, url, title, clip_info, selection,
                                  waiting.message_id, requester_id=message.from_user.id)
-        await change_status(job_id, "В очереди", force=True)
-        queue_event.set()
+        await queue_clip_or_offer_cache(job_id, language)
         return
     if info.get("kind") == "yandex_playlist":
         card_id = storage.add_card(message.chat.id, url, info["title"], info,
@@ -2467,6 +2522,95 @@ async def cancel_audio_edit_prompt(query: CallbackQuery) -> None:
     await query.answer("Запрос уже завершён", show_alert=True)
 
 
+def cached_video_paths(row, metadata: dict):
+    jobs_root = (DATA_DIR / "jobs").resolve()
+    for candidate in storage.cached_videos(row, metadata):
+        if metadata.get("_clip_cache_job_id") and candidate["id"] != metadata["_clip_cache_job_id"]:
+            continue
+        path = Path(candidate["file_path"])
+        try:
+            resolved = path.resolve()
+            if not path.is_symlink() and resolved.is_file() and resolved.parent == jobs_root / candidate["id"]:
+                yield candidate, resolved
+        except (OSError, RuntimeError):
+            continue
+
+
+async def queue_clip_or_offer_cache(job_id: str, language: str) -> None:
+    row = storage.get(job_id)
+    if row["selection"].startswith("video:"):
+        storage.update(job_id, status="awaiting_clip_cache")
+        metadata = json.loads(row["metadata"])
+        selected = row["selection"].split(":")[1]
+        requested = int(selected) if selected != "best" else metadata.get("_clip_max_dimension")
+        portrait = row["selection"].endswith(":portrait") or (
+            selected == "best" and is_portrait(metadata))
+        choices = {}
+        if requested:
+            for candidate, path in cached_video_paths(row, metadata):
+                try:
+                    media = await asyncio.to_thread(probe_cached_video, path)
+                    video = next(item for item in media["streams"] if item.get("codec_type") == "video")
+                    width, height = cached_video_dimensions(video)
+                    dimension = width if portrait else height
+                    if float(media["format"]["duration"]) + 0.05 < metadata["_clip_range"][1]:
+                        continue
+                except (KeyError, TypeError, ValueError, StopIteration, OSError, subprocess.SubprocessError):
+                    continue
+                if dimension == requested:
+                    choices.clear()
+                    break
+                if dimension > 0:
+                    choices.setdefault(str(dimension), candidate["id"])
+        if choices:
+            metadata["_clip_cache_options"] = choices
+            metadata["_clip_cache_portrait"] = portrait
+            storage.update(job_id, metadata=json.dumps(metadata, ensure_ascii=False))
+            resolutions = sorted(choices, key=lambda value: abs(int(value) - requested))[:4]
+            buttons = [[(f"Из кеша · {size}p", f"clipcache:{job_id}:{size}")] for size in resolutions]
+            buttons.append([(f"Скачать · {requested}p", f"clipcache:{job_id}:download")])
+            buttons.append([("Отмена", f"clipcache:{job_id}:cancel")])
+            await bot.send_message(row["owner_id"], "Сохранённое видео в другом разрешении. Как подготовить фрагмент?",
+                                   reply_markup=keyboard(buttons))
+            return
+        storage.update(job_id, status="queued")
+    await change_status(job_id, tr(language, "clip_queued").format(position=storage.queued_count()), force=True)
+    queue_event.set()
+
+
+@router.callback_query(F.data.startswith("clipcache:"))
+async def choose_clip_cache(query: CallbackQuery) -> None:
+    _, job_id, choice = (query.data or "").split(":", 2)
+    row = storage.get(job_id)
+    if (not callback_allowed(query, row) or row["status"] != "awaiting_clip_cache"
+            or (row["requester_id"] or row["owner_id"]) != query.from_user.id):
+        await query.answer("Вариант больше недоступен.", show_alert=True)
+        return
+    metadata = json.loads(row["metadata"])
+    choices = metadata.pop("_clip_cache_options", {})
+    portrait = metadata.pop("_clip_cache_portrait", False)
+    if choice == "cancel":
+        storage.update(job_id, status="cancelled")
+    elif choice == "download" or choice in choices:
+        if storage.queued_count() >= MAX_QUEUE_LENGTH:
+            await query.answer("Очередь заполнена. Попробуйте позже.", show_alert=True)
+            return
+        selection = row["selection"]
+        if choice == "download":
+            metadata["_skip_video_cache"] = True
+        else:
+            metadata["_clip_cache_job_id"] = choices[choice]
+            metadata.pop("_clip_max_dimension", None)
+            selection = f"video:{choice}" + (":portrait" if portrait else "")
+        storage.update(job_id, status="queued", selection=selection, metadata=json.dumps(metadata, ensure_ascii=False))
+        queue_event.set()
+    else:
+        await query.answer("Вариант больше недоступен.", show_alert=True)
+        return
+    await query.answer()
+    await query.message.edit_reply_markup(reply_markup=None)
+
+
 async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
     available = shutil.disk_usage(DATA_DIR).free
     max_file = available_file_limit(available)
@@ -2520,6 +2664,9 @@ async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
                 if event.get("type") == "progress":
                     amount = int(event.get("downloaded") or 0)
                     total = event.get("total")
+                    if progress_state[job_id]["stage"] == "conversion":
+                        progress_state[job_id].update(stage="downloading", started=time.monotonic())
+                        storage.update(job_id, status="downloading")
                     progress_state[job_id].update(downloaded=amount, total=total)
                     detail = f"{amount / 1024**2:.1f} МБ"
                     if total:
@@ -2563,10 +2710,98 @@ async def run_download_worker(row, job_dir: Path, job_id: str) -> Path:
                    str(audio_edit["codec"]), str(audio_edit["bitrate"]),
                    str(audio_edit["start"]), str(audio_edit["end"])]
     else:
+        cache_args = []
+        if row["selection"].startswith("video:") and not metadata.get("_skip_video_cache"):
+            for candidate, resolved in cached_video_paths(row, metadata):
+                if (row["selection"] == "video:best" and not metadata.get("_clip_max_dimension")
+                        and candidate["selection"] != "video:best"):
+                    continue
+                cache_args.extend(["--cached-video", str(resolved)])
+        if metadata.get("_clip_cache_job_id"):
+            cache_args.extend(["--cache-only", "1"])
         command = [sys.executable, "-m", "media_bot.workers.download", row["url"], row["selection"],
                    str(job_dir), str(max_file), str(MIN_FREE_BYTES), str(max_temp),
-                   "1" if apple_compatible else "0", *clip_args]
+                   "1" if apple_compatible else "0", *clip_args, *cache_args]
     return await execute(command, job_dir)
+
+
+def _validate_public_image_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Unsupported image URL")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    results = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    if not results or any(not ipaddress.ip_address(item[4][0]).is_global for item in results):
+        raise ValueError("Non-public image URL is blocked")
+    return url
+
+
+def download_public_image(url: str, destination: Path, max_bytes: int = 8 * 1024**2) -> bool:
+    current = _validate_public_image_url(url)
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(5):
+        request = urllib.request.Request(current, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with opener.open(request, timeout=15) as response:
+                received = 0
+                with destination.open("wb") as handle:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > max_bytes:
+                            destination.unlink(missing_ok=True)
+                            return False
+                        handle.write(chunk)
+                return received > 0
+        except urllib.error.HTTPError as exc:
+            location = exc.headers.get("Location") if exc.code in (301, 302, 303, 307, 308) else None
+            if not location:
+                raise
+            current = _validate_public_image_url(urljoin(current, location))
+    return False
+
+
+async def prepare_audio_cover(info: dict, job_dir: Path, job_id: str) -> tuple[Path | None, Path | None]:
+    """Prepare embedded cover art and Telegram thumbnail for an audio file."""
+    source_cover = job_dir / "cover-source"
+    cover = job_dir / "cover.jpg"
+    thumb = job_dir / "audio-thumb.jpg"
+    try:
+        photo_id = info.get("card_photo_file_id")
+        if photo_id:
+            try:
+                await bot.download(photo_id, destination=source_cover)
+            except Exception as exc:
+                log.warning("Could not download card cover for %s: %s", job_id, type(exc).__name__)
+        thumb_url = str(info.get("thumbnail") or "").strip()
+        if not source_cover.is_file() and thumb_url:
+            try:
+                await asyncio.to_thread(download_public_image, thumb_url, source_cover)
+            except Exception as exc:
+                log.warning("Could not download thumbnail URL for %s: %s", job_id, type(exc).__name__)
+        if not source_cover.is_file():
+            return None, None
+        await asyncio.to_thread(subprocess.run,
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_cover),
+             "-frames:v", "1", "-vf", "scale='min(1000,iw)':'min(1000,ih)':force_original_aspect_ratio=decrease",
+             "-q:v", "4", str(cover)], capture_output=True, timeout=60, check=True)
+        await asyncio.to_thread(subprocess.run,
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_cover),
+             "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease",
+             "-q:v", "5", str(thumb)], capture_output=True, timeout=60, check=True)
+        cover_file = cover if cover.is_file() and cover.stat().st_size > 0 else None
+        thumb_file = thumb if thumb.is_file() and 0 < thumb.stat().st_size < 200_000 else None
+        return cover_file, thumb_file
+    except Exception as exc:
+        log.warning("Could not prepare audio cover for %s: %s", job_id, type(exc).__name__)
+        return None, None
+    finally:
+        source_cover.unlink(missing_ok=True)
 
 
 async def process_job(job_id: str) -> None:
@@ -2598,6 +2833,7 @@ async def process_job(job_id: str) -> None:
             raise MediaError("Загрузка отменена.")
         path = await run_download_worker(row, job_dir, job_id)
     is_audio = row["selection"].startswith("audio:")
+    audio_thumb: Path | None = None
     if is_audio:
         info = json.loads(row["metadata"])
         target = path.with_name(audio_filename(
@@ -2607,7 +2843,8 @@ async def process_job(job_id: str) -> None:
                 raise MediaError("Не удалось безопасно назвать готовый аудиофайл.")
             path.rename(target)
             path = target
-        await asyncio.to_thread(write_audio_tags, path, info, row["title"])
+        audio_cover, audio_thumb = await prepare_audio_cover(info, job_dir, job_id)
+        await asyncio.to_thread(write_audio_tags, path, info, row["title"], audio_cover)
     if job_id in cancelled_jobs:
         raise MediaError("Загрузка отменена.")
     now = int(time.time())
@@ -2624,14 +2861,17 @@ async def process_job(job_id: str) -> None:
         return
     await change_status(job_id, status, force=True)
     caption, description_rest = result_caption(row, path.stat().st_size)
+    description_source_url = ""
     media = ProgressInputFile(path, job_id)
     if is_audio:
         audio_info = json.loads(row["metadata"])
         owner_audio = is_owner(row["owner_id"]) and is_owner(row["requester_id"] or row["owner_id"])
         tag_values = audio_tag_values(audio_info, row["title"])
+        thumb_file = FSInputFile(audio_thumb) if audio_thumb and audio_thumb.is_file() else None
         message = await bot.send_audio(row["owner_id"], media, caption=caption, parse_mode="HTML",
                                        performer=tag_values["artist"][:64] or None,
                                        title=tag_values["title"][:64],
+                                       thumbnail=thumb_file,
                                        reply_markup=result_buttons(job_id, True, owner_only=owner_audio),
                                        request_timeout=7200)
         file_id = message.audio.file_id if message.audio else None
@@ -2675,6 +2915,8 @@ async def process_job(job_id: str) -> None:
         except Exception as exc:
             log.warning("Video send failed for %s: %s", job_id, type(exc).__name__)
             progress_state[job_id]["uploaded"] = 0
+            caption, description_rest = result_caption(row, path.stat().st_size, video_document=True)
+            description_source_url = row["url"]
             message = await bot.send_document(row["owner_id"], ProgressInputFile(path, job_id), caption=caption,
                                               parse_mode="HTML", reply_markup=result_buttons(
                                                   job_id, False, owner_only=(row["owner_id"] == OWNER_ID and
@@ -2692,7 +2934,8 @@ async def process_job(job_id: str) -> None:
         log.warning("Could not remove group download request for %s: %s", job_id, type(exc).__name__)
     if description_rest:
         try:
-            await send_description_continuation(row["owner_id"], description_rest, message.message_id, row["url"])
+            await send_description_continuation(row["owner_id"], description_rest, message.message_id,
+                                                description_source_url)
         except Exception as exc:
             log.warning("Could not send description for %s: %s", job_id, type(exc).__name__)
     status_message_id = storage.get(job_id)["status_message_id"]
@@ -3015,7 +3258,8 @@ async def main() -> None:
     runner = await start_server(storage, os.environ["LINK_BIND_HOST"],
                                 int(os.environ["LINK_BIND_PORT"]),
                                 os.environ.get("TLS_CERT_FILE", ""), os.environ.get("TLS_KEY_FILE", ""),
-                                int(os.environ.get("LEGACY_LINK_PORT", "0")))
+                                int(os.environ.get("LEGACY_LINK_PORT", "0")),
+                                data_dir=DATA_DIR)
     async def configure_commands() -> None:
         if not OWNER_ID:
             return
@@ -3038,8 +3282,9 @@ async def main() -> None:
         except Exception as exc:
             log.warning("Could not set bot commands: %s", type(exc).__name__)
     dp = Dispatcher()
-    dp.include_router(create_transcription_router(OWNER_ID, DATA_DIR))
-    dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR, BOT_USERNAME))
+    active_external_tasks.clear()
+    dp.include_router(create_transcription_router(OWNER_ID, DATA_DIR, active_work=active_external_tasks))
+    dp.include_router(create_modal_vocal_router(OWNER_ID, DATA_DIR, BOT_USERNAME, active_work=active_external_tasks))
     dp.include_router(router)
     required_tasks = [asyncio.create_task(worker(), name="download worker"),
                       asyncio.create_task(playlist_scheduler(), name="playlist scheduler"),
